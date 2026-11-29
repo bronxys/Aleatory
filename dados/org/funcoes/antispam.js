@@ -4,14 +4,14 @@ const { unwrapMessageContainer, isStickerMessage } = require("./wa_adapter.js");
 
 const DEFAULT_CONFIG = {
   // ── 1) Cooldowns por categoria de comando (por membro) ──
-  // Comandos de figurinhas e comandos básicos: 5s
-  cmdCooldownMs: 5000,
+  // Comandos de figurinhas e comandos básicos: 12s por membro
+  cmdCooldownMs: 12000,
   // Menus (evita poluição no grupo): 30s por membro
   menuCooldownMs: 30000,
   // Play / downloads de música e vídeo: 30s por membro
   playCooldownMs: 30000,
-  // Aviso de cooldown enviado no máximo 1x por usuário a cada 1 minuto (depois bloqueia em silêncio)
-  cmdNoticeCooldownMs: 60000,
+  // Aviso de cooldown enviado no máximo 1x por usuário/grupo a cada 5 minutos (depois apenas reage com ⚠️)
+  cmdNoticeCooldownMs: 300000,
 
   // ── 2) Flood por categoria -> apaga rajada + aplica ADV (3/3 = BAN) ──
   // Mensagens de texto comuns
@@ -46,9 +46,9 @@ const DEFAULT_CONFIG = {
   groupNoticeCooldownMs: 2500,
   // Máximo de mensagens apagadas por rajada (com intervalo entre deletes no index.js)
   maxDeletePerBurst: 5,
-  // Controle de memória (container 1 GB — maior que 60s para preservar o cooldown de 1 min)
+  // Controle de memória (container 1 GB — maior que 5 min para preservar o cooldown de avisos)
   maxTrackedUsers: 600,
-  staleEntryMs: 120000,
+  staleEntryMs: 360000,
 };
 
 const _userStates = new Map();
@@ -283,7 +283,7 @@ function evaluateAntiSpam({
   const stateKey = `${groupId}_${userKey}`;
   const st = getOrCreateState(stateKey, now, cfg);
 
-  // ── 1) Cooldown por categoria de comando: Menus 30s · Play/Downloads 30s · Figurinhas/Básicos 5s ──
+  // ── 1) Cooldown por categoria de comando: Menus 30s · Play/Downloads 30s · Figurinhas/Básicos 12s ──
   if (isCmd) {
     const tier = classifyCommandCooldownTier(command);
     const tierUntil =
@@ -304,8 +304,8 @@ function evaluateAntiSpam({
             : cfg.cmdCooldownMs) / 1000
       );
       const remainingSec = Math.max(1, Math.ceil((activeUntil - now) / 1000));
-      const shouldNotify =
-        now >= st.cmdNoticeMutedUntil && canSendGroupNotice(groupId, now, cfg);
+      // Controle estritamente individual por usuário e por grupo (1 aviso a cada 5 minutos)
+      const shouldNotify = now >= st.cmdNoticeMutedUntil;
       if (shouldNotify) {
         st.cmdNoticeMutedUntil = now + cfg.cmdNoticeCooldownMs;
       }
@@ -315,6 +315,7 @@ function evaluateAntiSpam({
         tierCooldownSec,
         remainingSec,
         shouldNotify,
+        shouldReact: true,
         blockCommand: true,
       };
     }

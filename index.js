@@ -3060,29 +3060,18 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
             msgKey: info.key,
           });
 
-          // 1) Cooldown por categoria de comando (Menus 30s · Play 30s · Figurinhas/Básicos 5s)
+          // 1) Cooldown por categoria de comando (12s por membro · Menus/Play 30s · aviso 1x a cada 5 min + reação ⚠️)
           if (_asEval.action === "cmd_cooldown") {
+            conn
+              .sendMessage(from, { react: { text: "⚠️", key: info.key } })
+              .catch(() => { });
             if (_asEval.shouldNotify) {
-              const _asCmdMention = resolveMentionForMember(
-                sender,
-                groupMembers,
-                senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null,
-              );
-              const _tierLabel =
-                _asEval.tier === "menu"
-                  ? "menus"
-                  : _asEval.tier === "play"
-                    ? "play/downloads"
-                    : "comandos";
               const _tierSec = _asEval.tierCooldownSec || ANTISPAM_CFG.cmdCooldownMs / 1000;
               await conn
                 .sendMessage(
                   from,
                   {
-                    text:
-                      `> ⏳ *Aguarde ${_asEval.remainingSec}s* para usar ${_tierLabel} novamente, @${_asCmdMention.display}\n` +
-                      `> 🛡️ Anti-flood ativo · 1 a cada *${_tierSec}s* por membro`,
-                    mentions: [_asCmdMention.mentionJid],
+                    text: `> ⚠️ Aguarde ${_tierSec} segundos, antispam ativo.`,
                   },
                   { quoted: info },
                 )
@@ -20032,7 +20021,7 @@ _Remove da lista negra global_
             `> 🔗 *Links:* ${ANTISPAM_CFG.linkLimit} em ${ANTISPAM_CFG.linkWindowMs / 1000}s · 🎬 *Vídeos:* ${ANTISPAM_CFG.videoLimit} em ${ANTISPAM_CFG.videoWindowMs / 1000}s\n` +
             `> 🎭 *Figurinhas:* ${ANTISPAM_CFG.stickerLimit} em ${ANTISPAM_CFG.stickerWindowMs / 1000}s · 🖼️ *Mídias:* ${ANTISPAM_CFG.mediaLimit} em ${ANTISPAM_CFG.mediaWindowMs / 1000}s\n` +
             `> 💬 *Mensagens:* ${ANTISPAM_CFG.msgLimit} em ${ANTISPAM_CFG.msgWindowMs / 1000}s _(${ANTISPAM_CFG.repeatLimit} repetidas / ${ANTISPAM_CFG.mixedLimit} mistas)_\n` +
-            `> 🔇 *Anti-flood do bot:* aviso enviado no máx. *1x por minuto* por membro _(depois bloqueia em silêncio)_\n\n` +
+            `> 🔇 *Anti-flood do bot:* aviso de comando enviado *1x a cada ${Math.round(ANTISPAM_CFG.cmdNoticeCooldownMs / 60000)} min* por membro _(nas tentativas extras apenas reage com ⚠️)_\n\n` +
             `*Punições (\`${prefix}perfil\` / \`${prefix}advertidos\`):*\n` +
             `• 1ª vez: *1/3 ADV* · 2ª vez: *2/3 ADV* · 3ª vez: *BAN automático*\n\n` +
             `> ✅ ADMs e dono são isentos · Ativar: \`${prefix}antispam\``;
