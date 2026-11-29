@@ -35,6 +35,9 @@ const menu = (prefix, NomeDoBot, sender) => {
 │ 么 ${prefix}mutados
 │ 么 ${prefix}votarban "@"
 │ 么 ${prefix}resumo
+│ 么 ${prefix}ausente "motivo"
+│ 么 ${prefix}voltei
+│ 么 ${prefix}on
 │ 么 ${prefix}reagir
 │ 么 ${prefix}convite
 ╰─────────╯

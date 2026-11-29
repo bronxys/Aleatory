@@ -110,6 +110,16 @@ const {
   isDeletableUserMessage,
   enqueueMutedMessageDelete,
 } = require("./dados/org/funcoes/mute_manager.js");
+const {
+  recordGroupLastActivity,
+  loadGroupAusentes,
+  setMemberAusente,
+  removeMemberAusente,
+  findMentionedAusentes,
+  buildAusenteActivatedMessage,
+  buildAusenteNoticeMessage,
+  buildVolteiMessage,
+} = require("./dados/org/funcoes/ausente.js");
 
 const {
   fs,
@@ -970,7 +980,7 @@ function getNovidadesBroadcastText(customHeader = "", pfx = "!") {
     ...item("🤖", "Autoaceitar Silencioso", "Aprova entradas por ordem de chegada (5 a 60s), sem boas-vindas.", c("autoaceitar") + "  ·  " + c("infoaceitar")),
     ...item("👥", "Aceitar & Recusar Corrigidos", "Fila segura para aprovar ou recusar muitos pedidos sem falhar.", c("aceitar") + "  ·  " + c("recusar")),
     ...item("⏰", "Abrir & Fechar Simplificados", "Basta informar o tempo (ex: 15s, 15m ou 2h).", c("abrirgp") + "  ·  " + c("fechargp")),
-    ...item("🔇", "Silenciamento Reforçado", "Apaga qualquer mídia em sequência e bloqueia comandos do mutado.", c("mute") + "  ·  " + c("desmute")),
+    ...item("🔇", "Silenciamento Reforçado", "Apaga qualquer mídia em sequência e bloqueia comandos do mutado.", c("silenciar") + "  ·  " + c("dessilenciar")),
     ...item("🛡️", "Anti-Spam Aprimorado", "Intervalo de 12s por membro (30s em menus/play) e menos poluição.", c("antispam") + "  ·  " + c("infospam")),
     sep,
     "⚡  *ESTABILIDADE & PROTEÇÃO*",
@@ -2074,6 +2084,10 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
           if (_liveMute && Object.keys(_liveMute).length > 0) {
             index[0].mutedUsers = _liveMute;
           }
+          const _liveAus = loadGroupAusentes(from);
+          if (Array.isArray(_liveAus) && _liveAus.length > 0) {
+            index[0].ausentes = _liveAus;
+          }
         }
         fs.writeFileSync(dirGroup, JSON.stringify(index, null, 2) + "\n");
       }
@@ -3104,44 +3118,80 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
         }
       }
 
-      if (
-        isGroup &&
-        dataGp[0].ausentes?.length > 0 &&
-        menc_jid2?.length > 0 &&
-        JSON.stringify(dataGp[0].ausentes).includes(menc_jid2)
-      ) {
-        blue = [];
-        for (i of menc_jid2) {
-          if (groupAdmins.indexOf(String(i)) != -1)
-            blue.push(groupAdmins.indexOf(String(i)));
-        }
-        if (blue.length == 0) return;
-        big = [];
-        for (i of blue) {
-          big.push(groupAdmins[i]);
-        }
-        blr = [];
-        for (i = 0; i < big.length; i++) {
-          blr.push(
-            dataGp[0].ausentes[
-            dataGp[0].ausentes.map((i) => i.id).indexOf(big[i])
-            ],
-          );
-        }
-        for (i of blr) {
-          var blak = i;
-        }
-        mention(`
-╭─────────────
-┊ Registro de ausência.
-┊ 
-┊ ADM: @${blak.id.split("@")[0]}
-┊ 
-╰────◉◊
+      // ═══════ SISTEMA DE AUSÊNCIA (TODOS OS MEMBROS) + ÚLTIMA ATIVIDADE ═══════
+      if (isGroup && !info.key.fromMe) {
+        try {
+          const _isSettingAusenteCmd =
+            isCmd && (command === "ausente" || command === "afk" || command === "off");
+          const _senderCandidates = [
+            sender,
+            senderAlt,
+            info.key?.participant,
+            info.key?.participantAlt,
+          ].filter(Boolean);
 
-↺➤ Mensagem: ${blak.msg}
+          // Registra a última vez que o membro enviou mensagem no grupo (exceto ao ativar !ausente)
+          if (!_isSettingAusenteCmd) {
+            recordGroupLastActivity(from, _senderCandidates, groupMembers);
+          }
 
- ─────────────`);
+          // Detecta se alguém mencionou ou respondeu um membro ausente (ignora marcação em massa > 5)
+          const _ausMentions = Array.isArray(menc_jid2) ? menc_jid2 : [];
+          const _ausQuoted =
+            menc_prt ||
+            info.message?.extendedTextMessage?.contextInfo?.participant ||
+            null;
+          const _isMassTag = _ausMentions.length > 5;
+
+          if (!_isMassTag && (_ausMentions.length > 0 || _ausQuoted)) {
+            const _ausHits = findMentionedAusentes(from, {
+              mentionedJids: _ausMentions,
+              quotedParticipant: _ausQuoted,
+              senderCandidates: _senderCandidates,
+              groupMembers,
+            });
+
+            if (_ausHits.length > 0) {
+              const _toNotify = _ausHits.slice(0, 3);
+              const _blocks = [];
+              const _mentionJids = [];
+
+              for (const _ausEntry of _toNotify) {
+                const _extraPn =
+                  (_ausEntry.aliases || []).find((a) =>
+                    String(a).endsWith("@s.whatsapp.net"),
+                  ) || null;
+                const _ausM = resolveMentionForMember(
+                  _ausEntry.id,
+                  groupMembers,
+                  _extraPn,
+                );
+                _blocks.push(
+                  buildAusenteNoticeMessage({
+                    mentionTag: _ausM.tag,
+                    entry: _ausEntry,
+                  }),
+                );
+                if (_ausM.mentionJid) _mentionJids.push(_ausM.mentionJid);
+              }
+
+              if (_blocks.length > 0) {
+                await conn
+                  .sendMessage(
+                    from,
+                    {
+                      text: _blocks.join("\n\n"),
+                      mentions: Array.from(new Set(_mentionJids)),
+                    },
+                    { quoted: info },
+                  )
+                  .catch(() => { });
+              }
+            }
+          }
+        } catch (ausHookErr) {
+          console.error("[AUSENTE] Erro na detecção:", ausHookErr?.message || ausHookErr);
+        }
       }
 
       if (isBotGroupAdmins && isGroupAdmins && body === "apaga") {
@@ -13054,77 +13104,99 @@ Dono Oficial do bot: ${numerodono_ofc}
 
         case "ativo":
         case "on":
-        case "voltei":
-          if (!isGroupAdmins && !SoDono)
-            return reply("Comando apenas para administradores ou dono..");
-          if (DonoOficial) {
-            if (
-              fs.existsSync("./dados/org/json/afk-@" + numerodono_ofc + ".json")
-            ) {
+        case "voltei": {
+          if (!isGroup) {
+            if (DonoOficial && fs.existsSync("./dados/org/json/afk-@" + numerodono_ofc + ".json")) {
               DLT_FL("./dados/org/json/afk-@" + numerodono_ofc + ".json");
-              reply("Bem vindo de volta, agora você está online 🙂");
-            } else {
-              reply("Você não registrou nenhuma mensagem de ausência 🥱");
+              return reply("🟢 *Bem-vindo(a) de volta!* Agora você está online.");
             }
-          } else if (isGroupAdmins) {
-            if (!JSON.stringify(dataGp[0].ausentes).includes(sender))
-              return reply("Não há nenhum registro de ausência sua 🥱");
-            dataGp[0].ausentes.splice(
-              dataGp[0].ausentes.map((x) => x.id).indexOf(sender),
-              1,
-            );
-            setGp(dataGp);
-            reply("Registro de ausência tirada com sucesso 😏");
+            return reply(Res_SoGrupo);
           }
+
+          // Limpa eventual arquivo legado do dono caso exista
+          if (DonoOficial && fs.existsSync("./dados/org/json/afk-@" + numerodono_ofc + ".json")) {
+            try { DLT_FL("./dados/org/json/afk-@" + numerodono_ofc + ".json"); } catch { }
+          }
+
+          const _volRes = removeMemberAusente(
+            from,
+            {
+              sender,
+              senderAlt,
+              participant: info.key?.participant,
+              participantAlt: info.key?.participantAlt,
+              groupMembers,
+            },
+            { dataGpRef: dataGp },
+          );
+
+          if (!_volRes.ok) {
+            return reply(`ℹ️ Você não está marcado como ausente neste grupo.`);
+          }
+
+          const _volExtraPn =
+            senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null;
+          const _volM = resolveMentionForMember(sender, groupMembers, _volExtraPn);
+          const _volTxt = buildVolteiMessage({
+            mentionTag: _volM.tag,
+            removed: _volRes.removed,
+          });
+
+          await conn.sendMessage(
+            from,
+            {
+              text: _volTxt,
+              mentions: [_volM.mentionJid].filter(Boolean),
+            },
+            { quoted: info },
+          );
           break;
+        }
 
         case "ausente":
         case "off":
-        case "afk":
-          if (!isGroupAdmins && !SoDono)
-            return reply("Comando apenas para Adms e você não é um 🤨");
-          if (DonoOficial) {
-            msgtmp = moment.tz("America/Sao_Paulo").format("HH:mm:ss");
-            fs.writeFileSync(
-              `./dados/org/json/afk-@${setting.numerodono.replace(
-                new RegExp("[()+-/ +/]", "gi"),
-                "",
-              )}.json`,
-              JSON.stringify(
-                {
-                  Ausente_Desde: msgtmp,
-                  Motivo_Da_Ausência: q,
-                },
-                null,
-                2,
-              ),
-            );
-            reply(`Mensagem de ausência criada com sucesso 😏`);
-          } else if (isGroupAdmins) {
-            if (!q.trim())
-              return reply(
-                `Digite a mensagem de ausência, Exemplo: ${prefix + command
-                } Estou cagando 😏💩`,
-              );
-            if (!JSON.stringify(dataGp[0].ausentes).includes(sender)) {
-              dataGp[0].ausentes.push({ id: sender, msg: q.trim() });
-              setGp(dataGp);
-              reply(
-                "Mensagem de ausência criada com sucesso..\n\nSe deseja Desativar a mensagem de ausência use o comando ativo 😏",
-              );
-            } else {
-              dataGp[0].ausentes[
-                dataGp[0].ausentes.map((i) => i.id).indexOf(sender)
-              ].msg = q.trim();
-              setGp(dataGp);
-              reply(
-                "Mensagem de ausência alterada com sucesso..\n\nSe deseja Desativar a mensagem de ausência use o comando ativo",
-              );
-            }
-          } else {
-            return reply("Comando apenas para Adms e você não é um 🤨");
+        case "afk": {
+          if (!isGroup) return reply(Res_SoGrupo);
+
+          const _ausMotivo = q ? q.trim() : "";
+          const _ausRes = setMemberAusente(
+            from,
+            {
+              sender,
+              senderAlt,
+              participant: info.key?.participant,
+              participantAlt: info.key?.participantAlt,
+              pushName,
+              reason: _ausMotivo,
+              groupMembers,
+            },
+            { dataGpRef: dataGp },
+          );
+
+          if (!_ausRes.ok) {
+            return reply(`❌ Não foi possível registrar sua ausência. Tente novamente.`);
           }
+
+          const _ausExtraPn =
+            senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null;
+          const _ausM = resolveMentionForMember(sender, groupMembers, _ausExtraPn);
+          const _ausTxt = buildAusenteActivatedMessage({
+            mentionTag: _ausM.tag,
+            entry: _ausRes.entry,
+            updated: _ausRes.updated,
+            prefix,
+          });
+
+          await conn.sendMessage(
+            from,
+            {
+              text: _ausTxt,
+              mentions: [_ausM.mentionJid].filter(Boolean),
+            },
+            { quoted: info },
+          );
           break;
+        }
 
         case "reagir":
           const reactionMessage = {
