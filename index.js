@@ -39,6 +39,9 @@ const {
   isStickerMessage,
   isAudioStickerMessage,
   installNativeAudioStickerProtoExtension,
+  unwrapMessageContainer,
+  downloadMediaBuffer,
+  sendStickerWithAudio,
 } = require("./dados/org/funcoes/wa_adapter.js");
 const {
   handleRevelarCommand,
@@ -68,7 +71,23 @@ const {
   evaluateAntiSpam,
   resetAntiSpamState,
 } = require("./dados/org/funcoes/antispam.js");
+const {
+  inspectIncomingIaMessage,
+  generateIaTextReply,
+  generateRandomMentionQuestion,
+} = require("./dados/org/funcoes/ia_chat.js");
 const tttGame = require("./dados/org/tictactoe");
+const {
+  fetchBrasileiraoStandings,
+  fetchSerieAMatches,
+  formatStandingsMessage,
+  formatUpcomingMatchesMessage,
+  formatGroupVotesMessage,
+  formatBolaoRankingMessage,
+  registerMatchVote,
+  settleGroupMatches,
+  buildPollPayloadForMatch,
+} = require("./dados/org/funcoes/brasileirao.js");
 
 const {
   fs,
@@ -2278,167 +2297,169 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
         (i) => i.id === sender,
       );
 
+      // Helpers seguros para evitar crash/NaN no Sistema Gold
+      const _ensureGoldGroup = () => {
+        let idx = rggold.findIndex((i) => i && i.grupo === from);
+        if (idx < 0) {
+          rggold.push({ grupo: from, usus: [] });
+          idx = rggold.length - 1;
+          Goldrgs(rggold);
+        }
+        if (!Array.isArray(rggold[idx].usus)) rggold[idx].usus = [];
+        return rggold[idx];
+      };
+
+      const _ensureGoldUser = (uid) => {
+        if (!uid) return null;
+        const gp = _ensureGoldGroup();
+        let u = gp.usus.find((i) => i && i.id === uid);
+        if (!u) {
+          u = {
+            id: uid,
+            Golds: 0,
+            Banco: 0,
+            dailyLast: "",
+            dailyStreak: 0,
+            data: date,
+            emp_G: [],
+            emp_A: [],
+          };
+          gp.usus.push(u);
+          Goldrgs(rggold);
+        }
+        if (typeof u.Golds !== "number" || !Number.isFinite(u.Golds)) u.Golds = Number(u.Golds) || 0;
+        if (typeof u.Banco !== "number" || !Number.isFinite(u.Banco)) u.Banco = Number(u.Banco) || 0;
+        return u;
+      };
+
+      const _ensureChanceUser = (uid) => {
+        if (!uid || !dataGp?.[0]) return null;
+        if (!Array.isArray(dataGp[0].Chances)) dataGp[0].Chances = [];
+        let ch = dataGp[0].Chances.find((i) => i && i.id === uid);
+        if (!ch) {
+          ch = {
+            id: uid,
+            ChanceG: 0,
+            ChanceR: [],
+            ChanceAp: 0,
+            ChanceP: 0,
+            ChanceT: 0,
+            ChanceRasp: 0,
+            Vinganca: 0,
+            Cachaca: 0,
+            Escudo: [],
+            cassino: 0,
+            roletadasorte: false,
+            quiz: [],
+          };
+          dataGp[0].Chances.push(ch);
+          setGp(dataGp);
+        }
+        return ch;
+      };
+
       const S_Sistema = {
         RS_C: function (A, B, C) {
-          return dataGp[0].Chances.find((i) => i.id === A)[B] || C || null;
+          const ch = _ensureChanceUser(A);
+          if (!ch) return C ?? null;
+          const val = ch[B];
+          return val !== undefined && val !== null ? val : (C ?? null);
         },
 
         RS: function (A, B) {
-          if (ID_G_GOLD < 0) return;
-          return rggold[ID_G_GOLD].usus.find((i) => i.id === A)[B] || null;
+          const u = _ensureGoldUser(A);
+          if (!u) return 0;
+          const val = u[B];
+          if (B === "Golds" || B === "Banco") return Number(val) || 0;
+          return val ?? null;
         },
 
         ADD_C: function (A, B, X) {
-          dataGp[0].Chances.find((i) => i.id === A)[B] = X;
+          const ch = _ensureChanceUser(A);
+          if (!ch) return;
+          ch[B] = X;
           setGp(dataGp);
         },
 
         ADD_C_M: function (A, B, X) {
-          dataGp[0].Chances.find((i) => i.id === A)[B] += X;
+          const ch = _ensureChanceUser(A);
+          if (!ch) return;
+          const cur = Number(ch[B]);
+          ch[B] = (Number.isFinite(cur) ? cur : 0) + (Number(X) || 0);
           setGp(dataGp);
         },
 
         ADD_C_P: function (A, B, X) {
-          dataGp[0].Chances.find((i) => i.id === A)[B].push(X);
+          const ch = _ensureChanceUser(A);
+          if (!ch) return;
+          if (!Array.isArray(ch[B])) ch[B] = [];
+          ch[B].push(X);
           setGp(dataGp);
         },
 
         ADD: async function (A, Q) {
-          if (ID_G_GOLD < 0) return;
-          let DM_ = rggold[ID_G_GOLD].usus.find((i) => i.id === A);
-          if (!DM_) {
-            rggold[ID_G_GOLD].usus.push({
-              id: A,
-              Golds: 0,
-              data: date,
-              emp_G: [],
-              emp_A: [],
-            });
-            DM_ = rggold[ID_G_GOLD].usus.find((i) => i.id === A);
-          }
-          !DM_["Golds"] ? (DM_["Golds"] = Q) : (DM_["Golds"] += Q);
+          const qty = Math.floor(Number(Q));
+          if (!Number.isFinite(qty) || qty <= 0) return;
+          const DM_ = _ensureGoldUser(A);
+          if (!DM_) return;
+          DM_.Golds = (Number(DM_.Golds) || 0) + qty;
           Goldrgs(rggold);
         },
 
         ADD_2: async function (A, Q, X, X2) {
-          if (ID_G_GOLD < 0) return;
-          let DM_ = rggold[ID_G_GOLD].usus.find((i) => i.id === A);
-          if (!DM_) {
-            rggold[ID_G_GOLD].usus.push({
-              id: A,
-              Golds: 0,
-              data: date,
-              emp_G: [],
-              emp_A: [],
-            });
-            DM_ = rggold[ID_G_GOLD].usus.find((i) => i.id === A);
-          }
-          DM_["Golds"] += Q;
+          const qty = Math.floor(Number(Q));
+          const DM_ = _ensureGoldUser(A);
+          if (!DM_) return;
+          if (Number.isFinite(qty)) DM_.Golds = Math.max(0, (Number(DM_.Golds) || 0) + qty);
           DM_[X] = X2;
           Goldrgs(rggold);
         },
 
         RM: async function (A, Q) {
-          if (ID_G_GOLD < 0) return;
-          let DM_ = rggold[ID_G_GOLD].usus.find((i) => i.id === A);
-          if (!DM_) {
-            // If user doesn't exist, they have 0 gold
-            return reply(
-              "A quantidade que tem é inferior a que você deseja tirar.",
-            );
+          const qty = Math.floor(Number(Q));
+          if (!Number.isFinite(qty) || qty <= 0) return false;
+          const DM_ = _ensureGoldUser(A);
+          if (!DM_ || (DM_.Golds || 0) < qty) {
+            return false;
           }
-          if ((DM_?.Golds || 0) < Q)
-            return reply(
-              "A quantidade que tem é inferior a que você deseja tirar.",
-            );
-          DM_["Golds"] -= Q;
+          DM_.Golds = Math.max(0, (Number(DM_.Golds) || 0) - qty);
           Goldrgs(rggold);
+          return true;
+        },
+
+        RM_CLAMP: async function (A, Q) {
+          const qty = Math.floor(Number(Q));
+          if (!Number.isFinite(qty) || qty <= 0) return 0;
+          const DM_ = _ensureGoldUser(A);
+          if (!DM_) return 0;
+          const deducted = Math.min(Number(DM_.Golds) || 0, qty);
+          DM_.Golds = Math.max(0, (Number(DM_.Golds) || 0) - deducted);
+          Goldrgs(rggold);
+          return deducted;
         },
 
         R_A: async function (A, B, Q) {
-          if (ID_G_GOLD < 0) return;
-          let DM_ = rggold[ID_G_GOLD].usus.find((i) => i.id === A);
-          let DM_2 = rggold[ID_G_GOLD].usus.find((i) => i.id === B);
-
-          if (!DM_)
-            return mention(
-              `O usuário @${A.split("@")[0]} não possui registro no sistema.`,
-            );
-
-          if ((DM_?.Golds || 0) < Q)
-            return mention(
-              `A quantidade que tem é inferior a que você deseja tirar, do usuário ( @${A.split("@")[0]
-              } )`,
-            );
-
-          if (!DM_2) {
-            rggold[ID_G_GOLD].usus.push({
-              id: B,
-              Golds: 0,
-              data: date,
-              emp_G: [],
-              emp_A: [],
-            });
-            DM_2 = rggold[ID_G_GOLD].usus.find((i) => i.id === B);
-          }
-
-          DM_["Golds"] -= Q;
-          DM_2["Golds"] += Q;
+          const qty = Math.floor(Number(Q));
+          if (!Number.isFinite(qty) || qty <= 0) return false;
+          const DM_ = _ensureGoldUser(A);
+          const DM_2 = _ensureGoldUser(B);
+          if (!DM_ || !DM_2 || (DM_.Golds || 0) < qty) return false;
+          DM_.Golds -= qty;
+          DM_2.Golds += qty;
           Goldrgs(rggold);
+          return true;
         },
 
         A_R_2: async function (A, B, Q, Q2) {
-          if (ID_G_GOLD < 0) return;
-          let DM_ = rggold[ID_G_GOLD].usus.find((i) => i.id === A);
-          let DM_2 = rggold[ID_G_GOLD].usus.find((i) => i.id === B);
-
-          if (!DM_) {
-            rggold[ID_G_GOLD].usus.push({
-              id: A,
-              Golds: 0,
-              data: date,
-              emp_G: [],
-              emp_A: [],
-            });
-            DM_ = rggold[ID_G_GOLD].usus.find((i) => i.id === A);
-          }
-
-          if ((DM_?.Golds || 0) < Q) {
-            // Logic suggests this check is for A having enough 'something' or just a check?
-            // Original code checks (DM_?.Golds || 0) < Q for A (the one getting +Q?)
-            // Wait, A_R_2 adds Q to A and removes Q2 from B.
-            // Original check: if ((DM_?.Golds || 0) < Q) return error... for A.
-            // This doesn't make sense if A is receiving.
-            // Let's assume the original logic meant to check B or it was distinct.
-            // Actually, "A quantidade que tem é inferior a que você deseja tirar, do fdp ( @${A...} )"
-            // It implies checking A.
-            // But the operation is DM_["Golds"] += Q; DM_2["Golds"] -= Q2;
-            // Why check if A has < Q if we are ADDING to A?
-            // Maybe it's a loan payback where A pays B?
-            // Let's stick to auto-register logic and keep original checks if possible, or fix if obviously wrong.
-            // I'll assume valid checks for now but add auto-register.
-          }
-
-          if (!DM_2) {
-            rggold[ID_G_GOLD].usus.push({
-              id: B,
-              Golds: 0,
-              data: date,
-              emp_G: [],
-              emp_A: [],
-            });
-            DM_2 = rggold[ID_G_GOLD].usus.find((i) => i.id === B);
-          }
-
-          if ((DM_?.Golds || 0) < Q)
-            // Keeping original check for safety
-            return mention(
-              `A quantidade que tem é inferior a que você deseja tirar, do fdp ( @${A.split("@")[0]} )`,
-            );
-
-          DM_["Golds"] += Q;
-          DM_2["Golds"] -= Q2 || Q;
+          const qtyA = Math.floor(Number(Q)) || 0;
+          const qtyB = Math.floor(Number(Q2 || Q)) || 0;
+          const DM_ = _ensureGoldUser(A);
+          const DM_2 = _ensureGoldUser(B);
+          if (!DM_ || !DM_2) return false;
+          DM_.Golds = Math.max(0, (Number(DM_.Golds) || 0) + qtyA);
+          DM_2.Golds = Math.max(0, (Number(DM_2.Golds) || 0) - qtyB);
           Goldrgs(rggold);
+          return true;
         },
       };
 
@@ -3032,13 +3053,14 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
             groupId: from,
             userKey: extractNumber(sender) || sender,
             isCmd: Boolean(isCmd),
+            command: command || "",
             isSticker: _asIsSticker,
             messageObj: info.message,
             text: _asText,
             msgKey: info.key,
           });
 
-          // 1) Cooldown rígido de comandos (1 comando a cada 5s por pessoa)
+          // 1) Cooldown por categoria de comando (Menus 30s · Play 30s · Figurinhas/Básicos 5s)
           if (_asEval.action === "cmd_cooldown") {
             if (_asEval.shouldNotify) {
               const _asCmdMention = resolveMentionForMember(
@@ -3046,13 +3068,20 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
                 groupMembers,
                 senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null,
               );
+              const _tierLabel =
+                _asEval.tier === "menu"
+                  ? "menus"
+                  : _asEval.tier === "play"
+                    ? "play/downloads"
+                    : "comandos";
+              const _tierSec = _asEval.tierCooldownSec || ANTISPAM_CFG.cmdCooldownMs / 1000;
               await conn
                 .sendMessage(
                   from,
                   {
                     text:
-                      `> ⏳ *Aguarde ${_asEval.remainingSec}s* para usar outro comando, @${_asCmdMention.display}\n` +
-                      `> 🛡️ Anti-spam ativo · 1 comando a cada *${ANTISPAM_CFG.cmdCooldownMs / 1000}s*`,
+                      `> ⏳ *Aguarde ${_asEval.remainingSec}s* para usar ${_tierLabel} novamente, @${_asCmdMention.display}\n` +
+                      `> 🛡️ Anti-flood ativo · 1 a cada *${_tierSec}s* por membro`,
                     mentions: [_asCmdMention.mentionJid],
                   },
                   { quoted: info },
@@ -3638,18 +3667,66 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
             }
 
             const winnerJid = moving.winner === "O" ? moving.O : moving.X;
-            const winnerDisp = tttGame.stripDeviceAndDomain(winnerJid);
-            const winnerSymbol = moving.winner === "O" ? "⭕" : "❌";
-            const chatWon =
-              `*🎮 ᴊᴏɢᴏ ᴅᴀ ᴠᴇʟʜᴀ 🕹️*\n\n` +
-              `${boardStr}\n\n` +
-              `🏆 *Vencedor:* ${winnerSymbol} @${winnerDisp} 😎👑\n` +
-              `_*🥳 Parabéns @${winnerDisp} pela vitória! 🎉*_`;
-            await conn.sendMessage(
-              from,
-              { text: chatWon, mentions: pairMentions },
-              { quoted: info }
+            const winnerMention = resolveMentionForMember(
+              winnerJid,
+              gmList,
+              senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null,
             );
+            const winnerDisp = winnerMention.display || tttGame.stripDeviceAndDomain(winnerJid);
+            const winnerMentionJid = winnerMention.mentionJid || winnerJid;
+            const winnerSymbol = moving.winner === "O" ? "⭕" : "❌";
+
+            // Premiar o vencedor com +150 Golds (usando a chave padrão grupo === from no rggold)
+            const TTT_GOLD_REWARD = 150;
+            let _tttNewBalance = null;
+            try {
+              const _goldUserKey = sender || winnerJid;
+              const _uGold = _ensureGoldUser(_goldUserKey);
+              if (_uGold) {
+                _uGold.Golds = (Number(_uGold.Golds) || 0) + TTT_GOLD_REWARD;
+                _tttNewBalance = _uGold.Golds;
+                Goldrgs(rggold);
+              }
+            } catch (goldErr) {
+              console.error("[JOGODAVELHA-GOLD]", goldErr?.message || goldErr);
+            }
+
+            const _saldoTxt =
+              _tttNewBalance !== null ? ` _(Saldo: ${_tttNewBalance} Golds)_` : "";
+            const chatWon =
+              `🏆 *TEMOS UM VENCEDOR DO JOGO DA VELHA!* 🏆\n\n` +
+              `${boardStr}\n\n` +
+              `> 👑 *Campeão:* ${winnerSymbol} @${winnerDisp}\n` +
+              `> 🪙 *Prêmio:* *+${TTT_GOLD_REWARD} Golds*${_saldoTxt}\n` +
+              `> 🎉 Parabéns pela vitória, @${winnerDisp}!`;
+
+            const winMentions = [...new Set([winnerMentionJid, ...pairMentions].filter(Boolean))];
+            const bannerPath = path.join(__dirname, "dados", "jogodavelha_vencedor.jpg");
+            if (fs.existsSync(bannerPath)) {
+              await conn
+                .sendMessage(
+                  from,
+                  {
+                    image: fs.readFileSync(bannerPath),
+                    caption: chatWon,
+                    mentions: winMentions,
+                  },
+                  { quoted: info },
+                )
+                .catch(() =>
+                  conn.sendMessage(
+                    from,
+                    { text: chatWon, mentions: winMentions },
+                    { quoted: info },
+                  ),
+                );
+            } else {
+              await conn.sendMessage(
+                from,
+                { text: chatWon, mentions: winMentions },
+                { quoted: info },
+              );
+            }
             return;
           }
 
@@ -8604,17 +8681,28 @@ a abertura automática do grupo.
             if (!isGroup) return reply(Res_SoGrupo);
             if (!IS_sistemGold)
               return reply(
-                `│\n│  🚫 *SISTEMA DESATIVADO*\n├──────────────\n│  _O sistema Gold está desativado._`,
+                `> 🚫 *Sistema Gold desativado*\n> 💡 Peça a um ADM para ativar com \`${prefix}modogold\``,
               );
+            const _mgMention = resolveMentionForMember(
+              sender,
+              groupMembers,
+              senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null,
+            );
+            const _mgUser = _ensureGoldUser(sender);
             let ABC = "";
-            if (dataGp[0]?.comandos_gold) {
-              for (ah of dataGp[0].comandos_gold) {
-                ABC += `│  → *${ah.comando}* ─ ${ah.gold}G\n`;
+            if (Array.isArray(dataGp[0]?.comandos_gold)) {
+              for (const ah of dataGp[0].comandos_gold) {
+                ABC += `> • \`${prefix}${ah.comando}\` ─ *${ah.gold}G*\n`;
               }
             }
-            let _menuGoldTxt = menugold(prefix, sender);
+            let _menuGoldTxt = menugold(prefix, sender, {
+              display: _mgMention.display,
+              wallet: _mgUser?.Golds || 0,
+              bank: _mgUser?.Banco || 0,
+              streak: _mgUser?.dailyStreak || 0,
+            });
             if (ABC) {
-              _menuGoldTxt += `\n├── 🔥 *CONSUMO POR CMD* ──\n│\n${ABC}`;
+              _menuGoldTxt += `\n\n━━━ 🔥 *CUSTO POR COMANDO* ━━━\n${ABC}`;
             }
 
             try {
@@ -8626,7 +8714,7 @@ a abertura automática do grupo.
                 {
                   ...getMenuMedia(),
                   caption: _menuGoldTxt,
-                  mentions: [sender],
+                  mentions: [_mgMention.mentionJid],
                 },
                 { quoted: info },
               );
@@ -8635,7 +8723,7 @@ a abertura automática do grupo.
                 from,
                 {
                   text: _menuGoldTxt,
-                  mentions: [sender],
+                  mentions: [_mgMention.mentionJid],
                 },
                 { quoted: info },
               );
@@ -8725,17 +8813,17 @@ a abertura automática do grupo.
           if (!isGroup) return reply(Res_SoGrupo);
           if (!IS_sistemGold)
             return reply(
-              `│\n│  🚫 *SISTEMA DESATIVADO*\n├──────────────\n│  _O sistema Gold está desativado._`,
+              `> 🚫 *Sistema Gold desativado*\n> 💡 Ative com \`${prefix}modogold\``,
             );
 
-          var ab_c = dataGp[0].Chances.find((i) => i.id === sender);
-          if (ab_c?.cassino > 4) {
+          const _casCh = _ensureChanceUser(sender);
+          const _casUsed = Number(_casCh?.cassino) || 0;
+          if (_casUsed >= 5) {
             return reply(
-              `│\n│  🎰 *CASSINO GOLD*\n├──────────────\n│  🚫 *Limite diário atingido!*\n│  ⏳ Você já girou 5/5 vezes hoje.\n│  _A máquina está esfriando, volte amanhã!_`,
+              `> 🎰 *Cassino Gold — Limite atingido*\n> ⏳ Você já girou *5/5* vezes hoje. Volte amanhã!`,
             );
           }
-          !ab_c ? (ab_c.cassino = 1) : (ab_c.cassino += 1);
-          setGp(dataGp);
+          S_Sistema.ADD_C_M(sender, "cassino", 1);
 
           var Emj = ["🍒", "🍋", "🍉", "🔔", "💎", "7️⃣"];
           var A_ = [0, 1, 2, 3, 4, 5, 6, 7, 8];
@@ -8743,162 +8831,167 @@ a abertura automática do grupo.
             A_[b] = Emj[Math.floor(Math.random() * Emj.length)];
           });
 
-          const imgCassino = [
-            "https://images.unsplash.com/photo-1596838132731-3301c3fd4317?w=800&q=90",
-            "https://images.unsplash.com/photo-1605806616949-1e87b487cb2a?w=800&q=90",
-            "https://images.unsplash.com/photo-1518133910546-b6c2fb7d79e3?w=800&q=90",
-          ];
-          const rdImgCs =
-            imgCassino[Math.floor(Math.random() * imgCassino.length)];
+          const _casMention = resolveMentionForMember(
+            sender,
+            groupMembers,
+            senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null,
+          );
+          const _casLeft = Math.max(0, 5 - (Number(S_Sistema.RS_C(sender, "cassino", 0)) || 0));
 
-          async function Tx_r(Rst, win) {
-            const painel = `│\n│  🎰 *CASSINO GOLD*\n├──────────────\n│\n│  [ ${A_[0]} | ${A_[1]} | ${A_[2]} ]\n│  [ ${A_[3]} | ${A_[4]} | ${A_[5]} ] ⬅️\n│  [ ${A_[6]} | ${A_[7]} | ${A_[8]} ]\n│\n├──────────────\n│  ${Rst}`;
+          const sendCassinoResult = async (Rst, win) => {
+            const _saldoCas = S_Sistema.RS(sender, "Golds") || 0;
+            const painel =
+              `🎰 *CASSINO GOLD* · @${_casMention.display}\n\n` +
+              `┃ [ ${A_[0]} | ${A_[1]} | ${A_[2]} ]\n` +
+              `┃ [ ${A_[3]} | ${A_[4]} | ${A_[5]} ] ⬅️\n` +
+              `┃ [ ${A_[6]} | ${A_[7]} | ${A_[8]} ]\n\n` +
+              `> ${Rst}\n` +
+              `> 💰 Saldo: *${_saldoCas}G* · 🎟️ Giros restantes: *${_casLeft}/5*`;
 
-            try {
-              await conn.sendMessage(from, {
-                react: { text: win ? "🤑" : "😭", key: info.key },
-              });
-              await conn.sendMessage(from, {
-                image: { url: rdImgCs },
-                caption: painel,
-                mentions: [sender],
-              });
-            } catch {
-              conn.sendMessage(from, { text: painel, mentions: [sender] });
-            }
-          }
+            conn.sendMessage(from, { react: { text: win ? "🤑" : "😭", key: info.key } }).catch(() => { });
+            await conn.sendMessage(
+              from,
+              { text: painel, mentions: [_casMention.mentionJid] },
+              { quoted: info },
+            );
+          };
 
-          async function GnhG() {
-            S_Sistema.ADD(sender, 50);
-            Tx_r(`🎉 *JACKPOT!* Você ganhou +50 Golds!`, true);
-          }
+          const wonRow =
+            (A_[3] === A_[4] && A_[4] === A_[5]) ||
+            (A_[0] === A_[1] && A_[1] === A_[2]) ||
+            (A_[6] === A_[7] && A_[7] === A_[8]);
 
-          // Checa linha do meio
-          if (A_[3] === A_[4] && A_[4] === A_[5]) {
-            GnhG();
-          } else if (A_[0] === A_[1] && A_[1] === A_[2]) {
-            GnhG(); // Linha topo
-          } else if (A_[6] === A_[7] && A_[7] === A_[8]) {
-            GnhG(); // Linha base
+          if (wonRow) {
+            await S_Sistema.ADD(sender, 50);
+            await sendCassinoResult(`🎉 *JACKPOT!* Você ganhou *+50 Golds*!`, true);
           } else {
-            S_Sistema.RM(sender, 2);
-            Tx_r(
-              `❌ *PERDEU!* -2 Golds descontados.\n│  _Tente de novo mais tarde_`,
+            const lost = await S_Sistema.RM_CLAMP(sender, 2);
+            await sendCassinoResult(
+              lost > 0 ? `❌ *Não foi dessa vez!* *-${lost} Golds*` : `❌ *Não foi dessa vez!* _(Carteira zerada)_`,
               false,
             );
           }
           break;
         }
 
-        case "sorteiogold":
+        case "sorteiogold": {
           if (!isGroup) return reply(Res_SoGrupo);
           if (!IS_sistemGold)
-            return reply(
-              `│\n│  🚫 *SISTEMA DESATIVADO*\n├──────────────\n│  _O sistema Gold está desativado._`,
-            );
+            return reply(`> 🚫 *Sistema Gold desativado*\n> 💡 Ative com \`${prefix}modogold\``);
           if (!SoDono) return reply(Res_SoDono);
-          if (q.match(/[a-z]/i)) return reply("Apenas números!");
 
-          var DMN = rggold[ID_G_GOLD].usus;
-          var Usu_A = DMN[Math.floor(Math.random() * DMN.length)];
-          const valSorteio = Math.floor(q.trim());
-
-          S_Sistema.ADD(Usu_A.id, valSorteio);
-          const msgSorteio = `│\n│  🎁 *SORTEIO DE GOLD!* 🎉\n├──────────────\n│\n│  💰 *Prêmio:* ${valSorteio} Golds\n│  🏆 *Vencedor:* @${Usu_A.id.split("@")[0]}\n│\n├──────────────\n│  _Parabéns ao sortudo!_ 🎊`;
-
-          try {
-            await conn.sendMessage(from, {
-              react: { text: "🎉", key: info.key },
-            });
-            await conn.sendMessage(from, {
-              text: msgSorteio,
-              mentions: [Usu_A.id],
-            });
-          } catch {
-            conn.sendMessage(from, { text: msgSorteio });
+          const valSorteio = Math.floor(Number(q.trim()));
+          if (!Number.isFinite(valSorteio) || valSorteio <= 0) {
+            return reply(`> ⚠️ Informe um valor válido!\n> 💡 Ex.: \`${prefix}sorteiogold 100\``);
           }
+
+          const _gpSort = _ensureGoldGroup();
+          const DMN = (_gpSort.usus || []).filter((u) => u && u.id);
+          if (!DMN.length) {
+            return reply("> ⚠️ Ainda não há membros registrados na economia Gold deste grupo.");
+          }
+          const Usu_A = DMN[Math.floor(Math.random() * DMN.length)];
+          await S_Sistema.ADD(Usu_A.id, valSorteio);
+          const _sortM = resolveMentionForMember(Usu_A.id, groupMembers);
+
+          const msgSorteio =
+            `🎁 *SORTEIO DE GOLD!* 🎉\n\n` +
+            `> 🏆 Vencedor: @${_sortM.display}\n` +
+            `> 💰 Prêmio: *+${valSorteio} Golds*`;
+
+          conn.sendMessage(from, { react: { text: "🎉", key: info.key } }).catch(() => { });
+          await conn.sendMessage(
+            from,
+            { text: msgSorteio, mentions: [_sortM.mentionJid] },
+            { quoted: info },
+          );
           break;
+        }
 
         case "roletadasorte":
         case "roletads":
         case "roletagold": {
           if (!isGroup) return reply(Res_SoGrupo);
           if (!IS_sistemGold)
-            return reply(
-              `│\n│  🚫 *SISTEMA DESATIVADO*\n├──────────────\n│  _O sistema Gold está desativado._`,
-            );
+            return reply(`> 🚫 *Sistema Gold desativado*\n> 💡 Ative com \`${prefix}modogold\``);
 
           if (S_Sistema.RS_C(sender, "roletadasorte")) {
-            return reply(
-              `│\n│  🎡 *ROLETA DA SORTE*\n├──────────────\n│  🚫 *Você já girou hoje!*\n│  _Volte amanhã para mais uma chance._`,
-            );
+            return reply(`> 🎡 *Roleta da Sorte*\n> 🚫 Você já girou hoje! Volte amanhã.`);
           }
 
-          if (S_Sistema.RS(sender, "Golds") <= 25) {
-            return reply(
-              `│\n│  🎡 *ROLETA DA SORTE*\n├──────────────\n│  ❌ *Golds insuficientes*\n│  💰 Você precisa de pelo menos 25 Golds para girar a roleta.`,
-            );
+          const _rlMyGold = S_Sistema.RS(sender, "Golds") || 0;
+          if (_rlMyGold < 25) {
+            return reply(`> 🎡 *Roleta da Sorte*\n> ❌ Você precisa de pelo menos *25 Golds* _(Saldo: ${_rlMyGold}G)_.`);
           }
 
-          const imgRoleta = [
-            "https://images.unsplash.com/photo-1605806616949-1e87b487cb2a?w=800&q=90",
-            "https://images.unsplash.com/photo-1596838132731-3301c3fd4317?w=800&q=90",
-          ];
-          const rdImgRl =
-            imgRoleta[Math.floor(Math.random() * imgRoleta.length)];
-
-          const msgInicio = `│\n│  🎡 *GIRANDO A ROLETA...*\n├──────────────\n│\n│  ⏳ _Aguarde... o destino de @${sender.split("@")[0]} e de um alvo aleatório está sendo decidido!_\n│\n├──────────────\n│  _Pode ganhar muito ou perder feio!_`;
-
-          try {
-            await conn.sendMessage(from, {
-              react: { text: "🎡", key: info.key },
-            });
-            await conn.sendMessage(from, {
-              image: { url: rdImgRl },
-              caption: msgInicio,
-              mentions: [sender],
-            });
-          } catch {
-            conn.sendMessage(from, { text: msgInicio, mentions: [sender] });
-          }
-
-          var Rnd_U = Math.floor(Math.random() * rggold[ID_G_GOLD].usus.length);
-          var Gold_D = rggold[ID_G_GOLD].usus[Rnd_U];
-
-          var Rnd = Math.floor(Math.random() * 3);
-          var Rnd_G_M = Math.floor(
-            Math.random() * S_Sistema.RS(sender, "Golds"),
+          const _rlOthers = (_ensureGoldGroup().usus || []).filter(
+            (u) => u && u.id && u.id !== sender,
           );
-          var Rnd_G_D = Math.floor(Math.random() * (Gold_D.Golds || 0));
+          if (!_rlOthers.length) {
+            return reply(`> 🎡 *Roleta da Sorte*\n> ⚠️ Precisa haver pelo menos outro membro com carteira Gold no grupo.`);
+          }
+
+          const _rlSenderM = resolveMentionForMember(
+            sender,
+            groupMembers,
+            senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null,
+          );
+          const Gold_D = _rlOthers[Math.floor(Math.random() * _rlOthers.length)];
+          const _rlTargetM = resolveMentionForMember(Gold_D.id, groupMembers);
+
+          conn.sendMessage(from, { react: { text: "🎡", key: info.key } }).catch(() => { });
+          await conn.sendMessage(
+            from,
+            {
+              text:
+                `> 🎡 *Girando a Roleta da Sorte...*\n` +
+                `> ⏳ @${_rlSenderM.display} × @${_rlTargetM.display} — resultado em 4s!`,
+              mentions: [_rlSenderM.mentionJid, _rlTargetM.mentionJid],
+            },
+            { quoted: info },
+          );
+
+          const Rnd = Math.floor(Math.random() * 3);
+          const maxLose = Math.max(1, Math.min(_rlMyGold, Math.floor(_rlMyGold * 0.4)));
+          const targetGold = Number(Gold_D.Golds) || 0;
+          const maxWin = targetGold > 0 ? Math.max(1, Math.min(targetGold, Math.floor(targetGold * 0.4))) : 0;
+          const Rnd_G_M = Math.max(1, Math.floor(Math.random() * maxLose) + 1);
+          const Rnd_G_D = maxWin > 0 ? Math.max(1, Math.floor(Math.random() * maxWin) + 1) : 25;
+
+          S_Sistema.ADD_C(sender, "roletadasorte", true);
 
           setTimeout(async () => {
             let resTxt = "";
-            let resEmj = "";
-
             if (Rnd === 1) {
-              resTxt = `│\n│  🎡 *ROLETA DA SORTE*\n├──────────────\n│\n│  💥 *AZAR! VERMELHO!*\n│  📉 @${sender.split("@")[0]} rodou e se ferrou!\n│  💸 *PERDEU:* -${Rnd_G_M} Golds para @${Gold_D.id.split("@")[0]}\n│\n├──────────────\n│  _Roleta russa das moedas!_`;
-              S_Sistema.R_A(sender, Gold_D.id, Rnd_G_M);
-              resEmj = "📉";
+              await S_Sistema.R_A(sender, Gold_D.id, Rnd_G_M);
+              resTxt =
+                `> 🎡 *Roleta da Sorte — 💥 AZAR!*\n` +
+                `> 💸 @${_rlSenderM.display} perdeu *-${Rnd_G_M}G* para @${_rlTargetM.display}`;
             } else if (Rnd === 2) {
-              resTxt = `│\n│  🎡 *ROLETA DA SORTE*\n├──────────────\n│\n│  🍀 *SORTE! PRETO!*\n│  📈 @${sender.split("@")[0]} tirou a sorte grande!\n│  🤑 *GANHOU:* +${Rnd_G_D} Golds de @${Gold_D.id.split("@")[0]}\n│\n├──────────────\n│  _Levou a grana do maluco!_`;
-              S_Sistema.R_A(Gold_D.id, sender, Rnd_G_D);
-              resEmj = "🤑";
+              if (maxWin > 0) {
+                await S_Sistema.R_A(Gold_D.id, sender, Rnd_G_D);
+                resTxt =
+                  `> 🎡 *Roleta da Sorte — 🍀 SORTE GRANDE!*\n` +
+                  `> 🤑 @${_rlSenderM.display} ganhou *+${Rnd_G_D}G* de @${_rlTargetM.display}`;
+              } else {
+                await S_Sistema.ADD(sender, Rnd_G_D);
+                resTxt =
+                  `> 🎡 *Roleta da Sorte — 🍀 BÔNUS DA CASA!*\n` +
+                  `> 🤑 @${_rlSenderM.display} ganhou *+${Rnd_G_D}G* da banca!`;
+              }
             } else {
-              resTxt = `│\n│  🎡 *ROLETA DA SORTE*\n├──────────────\n│\n│  ⚪ *EMPATE! ZERO! *\n│  📉 A roleta parou no meio!\n│  🤷‍♂️ @${sender.split("@")[0]} não ganhou nem perdeu nada.\n│\n├──────────────\n│  _Pelo menos não saiu no prejuízo..._`;
-              resEmj = "🤷‍♂️";
+              resTxt =
+                `> 🎡 *Roleta da Sorte — ⚪ ZERO (EMPATE)!*\n` +
+                `> 🤷 @${_rlSenderM.display} não ganhou nem perdeu nada.`;
             }
 
-            try {
-              await conn.sendMessage(from, {
+            conn
+              .sendMessage(from, {
                 text: resTxt,
-                mentions: [sender, Gold_D.id],
-              });
-            } catch {
-              reply(resTxt);
-            }
-          }, 6000);
-
-          S_Sistema.ADD_C(sender, "roletadasorte", true);
+                mentions: [_rlSenderM.mentionJid, _rlTargetM.mentionJid],
+              })
+              .catch(() => { });
+          }, 4000);
           break;
         }
 
@@ -9124,63 +9217,350 @@ a abertura automática do grupo.
         }
 
         case "doargold":
-        case "doargolds": {
+        case "doargolds":
+        case "transferirgold":
+        case "pix":
+        case "pay": {
           if (!isGroup) return reply(Res_SoGrupo);
           if (!IS_sistemGold)
-            return reply(
-              `│\n│  🚫 *SISTEMA DESATIVADO*\n├──────────────\n│  _O sistema Gold está desativado._`,
-            );
+            return reply(`> 🚫 *Sistema Gold desativado*\n> 💡 Ative com \`${prefix}modogold\``);
 
-          const partes = q.trim().split("/");
-          if (partes.length < 2 || !menc_os2) {
+          const _rawDoar = q.trim();
+          const _valPart = _rawDoar.includes("/")
+            ? _rawDoar.split("/").slice(1).join("").trim()
+            : _rawDoar.split(/\s+/).pop();
+          const qdt_ = Math.floor(Number(_valPart));
+
+          if (!menc_os2 || !Number.isFinite(qdt_) || qdt_ <= 0) {
             return reply(
-              `│\n│  💝 *DOAÇÃO DE GOLD*\n├──────────────\n│  ❌ *Formato inválido*\n│  👉 *Uso:* ${prefix + command} @usuario/10\n│  💡 *Ex:* ${prefix + command} @Membro/50\n│\n│  ⚠️ _Apenas números após a barra (/)_`,
+              `> 💝 *Transferência de Gold*\n` +
+              `> 💡 Use: \`${prefix + command} @usuario/50\` _(ou \`${prefix + command} @usuario 50\`)_`,
             );
           }
-
-          const qdt_ = Math.floor(partes[1]);
-          if (isNaN(qdt_) || qdt_ <= 0)
-            return reply(
-              "❌ A quantidade a ser doada deve ser um número maior que zero.",
-            );
 
           if (menc_os2 === botNumber)
-            return reply("❌ Opa! Não precisa me doar Golds, obrigado! 🤖");
+            return reply("> 🤖 Opa! Não precisa me transferir Golds!");
           if (sender === menc_os2)
-            return reply("❌ Você não pode doar para si mesmo, seu doido.");
+            return reply("> ❌ Você não pode transferir Golds para si mesmo.");
 
-          if (S_Sistema.RS(sender, "Golds") < qdt_) {
+          const _meuSaldo = S_Sistema.RS(sender, "Golds") || 0;
+          if (_meuSaldo < qdt_) {
             return reply(
-              `│\n│  💝 *DOAÇÃO DE GOLD*\n├──────────────\n│  ❌ *Saldo insuficiente*\n│  💰 Você tentou doar: *${qdt_}*\n│  💵 Seu saldo: *${S_Sistema.RS(sender, "Golds")}*`,
+              `> ❌ *Saldo insuficiente*\n> 💰 Tentou enviar: *${qdt_}G* · Seu saldo: *${_meuSaldo}G*`,
             );
           }
 
-          S_Sistema.R_A(sender, menc_os2, qdt_);
+          await S_Sistema.R_A(sender, menc_os2, qdt_);
+          const _doadorM = resolveMentionForMember(
+            sender,
+            groupMembers,
+            senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null,
+          );
+          const _recebM = resolveMentionForMember(menc_os2, groupMembers);
 
-          const imgDoar = [
-            "https://images.unsplash.com/photo-1549465220-1a8b9238cd48?w=800&q=90",
-            "https://images.unsplash.com/photo-1513885535751-8b9238bd345a?w=800&q=90",
-            "https://images.unsplash.com/photo-1513201099705-a9746e1e201f?w=800&q=90",
-          ];
-          const rdImgDoar = imgDoar[Math.floor(Math.random() * imgDoar.length)];
+          conn.sendMessage(from, { react: { text: "💝", key: info.key } }).catch(() => { });
+          await conn.sendMessage(
+            from,
+            {
+              text:
+                `> 💝 *Transferência concluída!*\n` +
+                `> 👤 @${_doadorM.display} ➜ @${_recebM.display}\n` +
+                `> 💰 Valor: *+${qdt_} Golds*`,
+              mentions: [_doadorM.mentionJid, _recebM.mentionJid],
+            },
+            { quoted: info },
+          );
+          break;
+        }
 
-          const msgDoar = `│\n│  💝 *DOAÇÃO REALIZADA!*\n├──────────────\n│\n│  🎁 *VALOR:* +${qdt_} Golds\n│  👑 *DOADOR:* @${sender.split("@")[0]}\n│  🎉 *RECEBEDOR:* @${menc_os2.split("@")[0]}\n│\n├──────────────\n│  _A generosidade gera riqueza!_ ✨`;
+        // ═══ NOVAS FUNÇÕES GOLD: DAILY, BANCO/COFRE, CARA OU COROA, DADO, RASPADINHA ═══
+        case "daily":
+        case "diario":
+        case "recompensa":
+        case "bonusdiario": {
+          if (!isGroup) return reply(Res_SoGrupo);
+          if (!IS_sistemGold)
+            return reply(`> 🚫 *Sistema Gold desativado*\n> 💡 Ative com \`${prefix}modogold\``);
 
-          try {
-            await conn.sendMessage(from, {
-              react: { text: "💝", key: info.key },
-            });
-            await conn.sendMessage(from, {
-              image: { url: rdImgDoar },
-              caption: msgDoar,
-              mentions: [sender, menc_os2],
-            });
-          } catch {
-            conn.sendMessage(from, {
-              text: msgDoar,
-              mentions: [sender, menc_os2],
-            });
+          const _uD = _ensureGoldUser(sender);
+          const _todayStr = new Date().toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+          const _yestDate = new Date(Date.now() - 86400000).toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+
+          if (_uD.dailyLast === _todayStr) {
+            return reply(
+              `> ⏳ *Bônus diário já resgatado hoje!*\n` +
+              `> 🔥 Sequência atual: *${_uD.dailyStreak || 1} dia(s)* · Volte amanhã!`,
+            );
           }
+
+          const nextStreak = _uD.dailyLast === _yestDate ? (Number(_uD.dailyStreak) || 0) + 1 : 1;
+          const bonus = Math.min(155, 50 + (nextStreak - 1) * 15);
+          _uD.dailyLast = _todayStr;
+          _uD.dailyStreak = nextStreak;
+          _uD.Golds = (Number(_uD.Golds) || 0) + bonus;
+          Goldrgs(rggold);
+
+          const _dM = resolveMentionForMember(
+            sender,
+            groupMembers,
+            senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null,
+          );
+          conn.sendMessage(from, { react: { text: "🎁", key: info.key } }).catch(() => { });
+          await conn.sendMessage(
+            from,
+            {
+              text:
+                `> 🎁 *Bônus Diário Resgatado!* — @${_dM.display}\n` +
+                `> 💰 Ganhou: *+${bonus} Golds* _(Saldo: ${_uD.Golds}G)_\n` +
+                `> 🔥 Sequência: *Dia ${nextStreak}* _(próximo: +${Math.min(155, 50 + nextStreak * 15)}G)_`,
+              mentions: [_dM.mentionJid],
+            },
+            { quoted: info },
+          );
+          break;
+        }
+
+        case "banco":
+        case "cofre":
+        case "depositar":
+        case "sacar": {
+          if (!isGroup) return reply(Res_SoGrupo);
+          if (!IS_sistemGold)
+            return reply(`> 🚫 *Sistema Gold desativado*\n> 💡 Ative com \`${prefix}modogold\``);
+
+          const _uB = _ensureGoldUser(sender);
+          const _bM = resolveMentionForMember(
+            sender,
+            groupMembers,
+            senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null,
+          );
+          const argB = q.trim().toLowerCase();
+
+          if (command === "depositar") {
+            const val = argB === "tudo" || argB === "all" ? _uB.Golds : Math.floor(Number(argB));
+            if (!Number.isFinite(val) || val <= 0) {
+              return reply(`> 🏦 Use \`${prefix}depositar <valor|tudo>\` _(Carteira: ${_uB.Golds}G)_`);
+            }
+            if (_uB.Golds < val) {
+              return reply(`> ❌ Saldo insuficiente na carteira _(Você tem *${_uB.Golds}G*)_.`);
+            }
+            _uB.Golds -= val;
+            _uB.Banco = (Number(_uB.Banco) || 0) + val;
+            Goldrgs(rggold);
+            await conn.sendMessage(
+              from,
+              {
+                text:
+                  `> 🏦 *Depósito realizado!* — @${_bM.display}\n` +
+                  `> 🔒 Guardou *+${val}G* no cofre _(protegido contra roubo)_\n` +
+                  `> 💰 Carteira: *${_uB.Golds}G* · 🏦 Cofre: *${_uB.Banco}G*`,
+                mentions: [_bM.mentionJid],
+              },
+              { quoted: info },
+            );
+            break;
+          }
+
+          if (command === "sacar") {
+            const val = argB === "tudo" || argB === "all" ? _uB.Banco : Math.floor(Number(argB));
+            if (!Number.isFinite(val) || val <= 0) {
+              return reply(`> 🏦 Use \`${prefix}sacar <valor|tudo>\` _(Cofre: ${_uB.Banco}G)_`);
+            }
+            if ((_uB.Banco || 0) < val) {
+              return reply(`> ❌ Saldo insuficiente no cofre _(Você tem *${_uB.Banco || 0}G*)_.`);
+            }
+            _uB.Banco -= val;
+            _uB.Golds += val;
+            Goldrgs(rggold);
+            await conn.sendMessage(
+              from,
+              {
+                text:
+                  `> 🏦 *Saque realizado!* — @${_bM.display}\n` +
+                  `> 💵 Retirou *${val}G* para a carteira\n` +
+                  `> 💰 Carteira: *${_uB.Golds}G* · 🏦 Cofre: *${_uB.Banco}G*`,
+                mentions: [_bM.mentionJid],
+              },
+              { quoted: info },
+            );
+            break;
+          }
+
+          await conn.sendMessage(
+            from,
+            {
+              text:
+                `> 🏦 *Banco Gold* — @${_bM.display}\n` +
+                `> 💰 Carteira: *${_uB.Golds}G*\n` +
+                `> 🔒 Cofre (protegido): *${_uB.Banco || 0}G*\n` +
+                `> 💎 Patrimônio total: *${_uB.Golds + (_uB.Banco || 0)}G*\n` +
+                `> 💡 \`${prefix}depositar <valor|tudo>\` · \`${prefix}sacar <valor|tudo>\``,
+              mentions: [_bM.mentionJid],
+            },
+            { quoted: info },
+          );
+          break;
+        }
+
+        case "caraoucoroa":
+        case "moedagold":
+        case "coinflip":
+        case "flip": {
+          if (!isGroup) return reply(Res_SoGrupo);
+          if (!IS_sistemGold)
+            return reply(`> 🚫 *Sistema Gold desativado*\n> 💡 Ative com \`${prefix}modogold\``);
+
+          const [ladoRaw, valRaw] = q.trim().toLowerCase().split(/\s+/);
+          const lado = ladoRaw === "cara" ? "cara" : ladoRaw === "coroa" ? "coroa" : null;
+          const aposta = Math.floor(Number(valRaw));
+          if (!lado || !Number.isFinite(aposta) || aposta <= 0 || aposta > 500) {
+            return reply(
+              `> 🪙 *Cara ou Coroa (paga 2x)*\n` +
+              `> 💡 Use: \`${prefix + command} cara 50\` ou \`${prefix + command} coroa 50\` _(máx. 500G)_`,
+            );
+          }
+
+          const _saldoCf = S_Sistema.RS(sender, "Golds") || 0;
+          if (_saldoCf < aposta) {
+            return reply(`> ❌ Saldo insuficiente _(Você tem *${_saldoCf}G*)_.`);
+          }
+
+          const sorteio = Math.random() < 0.5 ? "cara" : "coroa";
+          const ganhou = sorteio === lado;
+          if (ganhou) await S_Sistema.ADD(sender, aposta);
+          else await S_Sistema.RM_CLAMP(sender, aposta);
+
+          const _cfM = resolveMentionForMember(
+            sender,
+            groupMembers,
+            senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null,
+          );
+          conn.sendMessage(from, { react: { text: ganhou ? "🤑" : "🪙", key: info.key } }).catch(() => { });
+          await conn.sendMessage(
+            from,
+            {
+              text:
+                `> 🪙 *Cara ou Coroa* — @${_cfM.display}\n` +
+                `> 🎯 Caiu: *${sorteio.toUpperCase()}* _(você escolheu ${lado})_\n` +
+                `> ${ganhou ? `✅ *GANHOU +${aposta} Golds!*` : `❌ *PERDEU -${aposta} Golds!*`} · Saldo: *${S_Sistema.RS(sender, "Golds")}G*`,
+              mentions: [_cfM.mentionJid],
+            },
+            { quoted: info },
+          );
+          break;
+        }
+
+        case "dado":
+        case "dadosgold":
+        case "rolardado": {
+          if (!isGroup) return reply(Res_SoGrupo);
+          if (!IS_sistemGold)
+            return reply(`> 🚫 *Sistema Gold desativado*\n> 💡 Ative com \`${prefix}modogold\``);
+
+          const [numRaw, valRaw] = q.trim().split(/\s+/);
+          const escolha = Math.floor(Number(numRaw));
+          const aposta = Math.floor(Number(valRaw));
+          if (![1, 2, 3, 4, 5, 6].includes(escolha) || !Number.isFinite(aposta) || aposta <= 0 || aposta > 300) {
+            return reply(
+              `> 🎲 *Dado da Sorte (paga 4x)*\n` +
+              `> 💡 Use: \`${prefix + command} <1 a 6> <valor>\` _(ex: \`${prefix}dado 6 50\`, máx. 300G)_`,
+            );
+          }
+
+          const _saldoD = S_Sistema.RS(sender, "Golds") || 0;
+          if (_saldoD < aposta) {
+            return reply(`> ❌ Saldo insuficiente _(Você tem *${_saldoD}G*)_.`);
+          }
+
+          const rolou = Math.floor(Math.random() * 6) + 1;
+          const faces = ["⚀", "⚁", "⚂", "⚃", "⚄", "⚅"];
+          const ganhou = rolou === escolha;
+          const premio = aposta * 3; // lucro líquido 3x (retorno total 4x)
+          if (ganhou) await S_Sistema.ADD(sender, premio);
+          else await S_Sistema.RM_CLAMP(sender, aposta);
+
+          const _ddM = resolveMentionForMember(
+            sender,
+            groupMembers,
+            senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null,
+          );
+          conn.sendMessage(from, { react: { text: ganhou ? "🎯" : "🎲", key: info.key } }).catch(() => { });
+          await conn.sendMessage(
+            from,
+            {
+              text:
+                `> 🎲 *Dado da Sorte* — @${_ddM.display}\n` +
+                `> ${faces[rolou - 1]} Caiu *${rolou}* _(sua escolha: ${escolha})_\n` +
+                `> ${ganhou ? `🏆 *CRAVOU! +${premio} Golds!*` : `❌ *Errou! -${aposta} Golds*`} · Saldo: *${S_Sistema.RS(sender, "Golds")}G*`,
+              mentions: [_ddM.mentionJid],
+            },
+            { quoted: info },
+          );
+          break;
+        }
+
+        case "raspadinha":
+        case "raspar":
+        case "bilhete": {
+          if (!isGroup) return reply(Res_SoGrupo);
+          if (!IS_sistemGold)
+            return reply(`> 🚫 *Sistema Gold desativado*\n> 💡 Ative com \`${prefix}modogold\``);
+
+          const _rUsed = Number(S_Sistema.RS_C(sender, "ChanceRasp", 0)) || 0;
+          if (_rUsed >= 3) {
+            return reply(`> 🎟️ *Raspadinha*\n> ⏳ Você já raspou *3/3* bilhetes hoje. Volte amanhã!`);
+          }
+          const CUSTO_RASP = 25;
+          const _saldoR = S_Sistema.RS(sender, "Golds") || 0;
+          if (_saldoR < CUSTO_RASP) {
+            return reply(`> 🎟️ *Raspadinha custa ${CUSTO_RASP}G*\n> ❌ Seu saldo: *${_saldoR}G*`);
+          }
+
+          await S_Sistema.RM_CLAMP(sender, CUSTO_RASP);
+          S_Sistema.ADD_C_M(sender, "ChanceRasp", 1);
+
+          const pool = [
+            { e: "🍒", p: 60 },
+            { e: "🍀", p: 100 },
+            { e: "🪙", p: 150 },
+            { e: "💎", p: 300 },
+            { e: "💣", p: 0 },
+            { e: "🍋", p: 45 },
+          ];
+          const grid = Array.from({ length: 9 }, () => pool[Math.floor(Math.random() * pool.length)]);
+          const counts = {};
+          for (const cell of grid) counts[cell.e] = (counts[cell.e] || 0) + 1;
+          let bestWin = 0;
+          let winEmoji = "";
+          for (const item of pool) {
+            if (item.p > 0 && (counts[item.e] || 0) >= 3 && item.p > bestWin) {
+              bestWin = item.p;
+              winEmoji = item.e;
+            }
+          }
+          if (bestWin > 0) await S_Sistema.ADD(sender, bestWin);
+
+          const _rM = resolveMentionForMember(
+            sender,
+            groupMembers,
+            senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null,
+          );
+          const _rLeft = Math.max(0, 3 - (Number(S_Sistema.RS_C(sender, "ChanceRasp", 0)) || 0));
+          conn.sendMessage(from, { react: { text: bestWin > 0 ? "🤑" : "🎟️", key: info.key } }).catch(() => { });
+          await conn.sendMessage(
+            from,
+            {
+              text:
+                `🎟️ *RASPADINHA GOLD* · @${_rM.display}\n\n` +
+                `┃ [ ${grid[0].e} | ${grid[1].e} | ${grid[2].e} ]\n` +
+                `┃ [ ${grid[3].e} | ${grid[4].e} | ${grid[5].e} ]\n` +
+                `┃ [ ${grid[6].e} | ${grid[7].e} | ${grid[8].e} ]\n\n` +
+                `> ${bestWin > 0 ? `🎉 *PREMIADA (${winEmoji}×3)!* Ganhou *+${bestWin} Golds*!` : `❌ *Não premiada* (-${CUSTO_RASP}G)`}\n` +
+                `> 💰 Saldo: *${S_Sistema.RS(sender, "Golds")}G* · 🎟️ Restantes: *${_rLeft}/3*`,
+              mentions: [_rM.mentionJid],
+            },
+            { quoted: info },
+          );
           break;
         }
 
@@ -10788,7 +11168,8 @@ ___-________-_____
           }
           break;
 
-        // ========== TABELA BRASILEIRÃO SÉRIE A e B ========== \\
+        // ========== BRASILEIRÃO SÉRIE A, SÉRIE B & VOTAÇÃO/BOLÃO ========== \\
+        case "brasileirao":
         case "brasileiraoa":
         case "brasileirao_a":
         case "brasileirao-a":
@@ -10799,122 +11180,39 @@ ___-________-_____
           {
             try {
               reply(Res_Aguarde);
-              const anoAtual = new Date().getFullYear();
-              let dados = null;
+              const [standings, matchesData] = await Promise.all([
+                fetchBrasileiraoStandings("A"),
+                fetchSerieAMatches().catch(() => ({ upcoming: [], live: [], finished: [] })),
+              ]);
 
-              // Tentar buscar tabela do ano atual e anterior
-              for (const ano of [anoAtual, anoAtual - 1]) {
-                const res = await axios.get(
-                  `https://www.thesportsdb.com/api/v1/json/3/lookuptable.php?l=4351&s=${ano}`,
-                  { timeout: 15000 },
-                );
-                if (res.data?.table && res.data.table.length > 0) {
-                  dados = res.data.table;
-                  break;
-                }
-              }
-
-              if (!dados || dados.length === 0) {
+              if (!standings || !standings.teams?.length) {
                 return reply(
-                  "⚠️ Tabela do Brasileirão Série A ainda não disponível para esta temporada.",
+                  "> ⚠️ *Tabela do Brasileirão Série A indisponível no momento*\n> 💡 Tente novamente em alguns instantes"
                 );
               }
 
-              // Buscar badges em alta qualidade de todos os times
-              let badgeMap = {};
-              try {
-                const teamsRes = await axios.get(
-                  "https://www.thesportsdb.com/api/v1/json/3/search_all_teams.php?l=Brazilian%20Serie%20A",
-                  { timeout: 10000 },
-                );
-                if (teamsRes.data?.teams) {
-                  for (const team of teamsRes.data.teams) {
-                    // Remover /tiny ou /small do final para ter alta qualidade
-                    const hqBadge = team.strBadge
-                      ? team.strBadge.replace(/\/(tiny|small|medium)$/i, "")
-                      : "";
-                    badgeMap[team.strTeam.toLowerCase()] = hqBadge;
-                  }
-                }
-              } catch (e) { }
+              const txt = formatStandingsMessage(standings, {
+                prefix,
+                botName: NomeDoBot,
+                upcomingMatches: matchesData?.upcoming || [],
+              });
 
-              // Badge do líder em alta qualidade
-              let imgLider = "";
-              const liderNome = dados[0].strTeam.toLowerCase();
-              if (badgeMap[liderNome]) {
-                imgLider = badgeMap[liderNome];
+              const imgLider = standings.leaderLogo;
+              if (imgLider) {
+                await conn
+                  .sendMessage(
+                    from,
+                    { image: { url: imgLider }, caption: txt },
+                    { quoted: info },
+                  )
+                  .catch(() => reply(txt));
               } else {
-                imgLider = dados[0].strBadge
-                  ? dados[0].strBadge.replace(/\/(tiny|small|medium)$/i, "")
-                  : "https://www.thesportsdb.com/images/media/league/badge/iup20h1718116940.png";
+                await reply(txt);
               }
-
-              // Montar tabela organizada
-              const temporada = dados[0].strSeason || anoAtual;
-              let txt = `⚽🏆 *BRASILEIRÃO SÉRIE A ${temporada}* 🏆⚽\n`;
-              txt += `━━━━━━━━━━━━━━━━━━━━━━━━\n`;
-              txt += `📊 *Classificação Atualizada*\n\n`;
-
-              // Legenda de zona por posição
-              const getEmoji = (pos) => {
-                if (pos <= 4) return "🟢"; // Libertadores
-                if (pos <= 6) return "🔵"; // Pré-Libertadores
-                if (pos <= 12) return "🟡"; // Sul-Americana
-                if (pos >= 17) return "🔴"; // Rebaixamento
-                return "⚪";
-              };
-
-              const totalTimes = Math.min(dados.length, 20);
-              for (let i = 0; i < totalTimes; i++) {
-                const t = dados[i];
-                const pos = Number(t.intRank);
-                const emoji = getEmoji(pos);
-                const posStr = String(pos).padStart(2, " ");
-                const pts = String(t.intPoints || 0).padStart(2, " ");
-                const jgs = t.intPlayed || 0;
-                const vit = t.intWin || 0;
-                const emp = t.intDraw || 0;
-                const der = t.intLoss || 0;
-                const gf = t.intGoalsFor || 0;
-                const gc = t.intGoalsAgainst || 0;
-                const sg =
-                  Number(t.intGoalDifference) >= 0
-                    ? `+${t.intGoalDifference}`
-                    : `${t.intGoalDifference}`;
-
-                // Nome do time com troféu pro líder e medalhas
-                let nomeExtra = "";
-                if (pos === 1) nomeExtra = " 👑";
-                else if (pos === 2) nomeExtra = " 🥈";
-                else if (pos === 3) nomeExtra = " 🥉";
-
-                txt += `${emoji} *${posStr}°* │ *${t.strTeam}*${nomeExtra}\n`;
-                txt += `       *${pts}pts* │ ${jgs}J ${vit}V ${emp}E ${der}D │ ${gf}:${gc} (${sg})\n`;
-
-                // Separadores visuais por zona
-                if (pos === 4) txt += `   ┈┈┈ 🏆 *Libertadores* ┈┈┈\n`;
-                else if (pos === 6) txt += `   ┈┈┈ 🏅 *Pré-Liberta* ┈┈┈\n`;
-                else if (pos === 12) txt += `   ┈┈┈ 🟡 *Sul-Americana* ┈┈┈\n`;
-                else if (pos === 16) txt += `   ┈┈┈ ⚠️ *Z. Rebaixamento* ┈┈┈\n`;
-              }
-
-              txt += `\n━━━━━━━━━━━━━━━━━━━━━━━━\n`;
-              txt += `🟢 Libertadores  🔵 Pré-Liberta\n`;
-              txt += `🟡 Sul-Americana  🔴 Rebaixamento\n`;
-              txt += `📅 ${dados[0].dateUpdated?.split(" ")[0] || "—"}\n`;
-              txt += `🏟️ ${totalTimes} clubes │ *${NomeDoBot}*`;
-
-              conn
-                .sendMessage(
-                  from,
-                  { image: { url: imgLider }, caption: txt },
-                  { quoted: info },
-                )
-                .catch(() => reply(txt));
             } catch (e) {
               console.error("[BRASILEIRAO-A]", e.message || e);
               return reply(
-                "❌ Erro ao buscar tabela do Brasileirão Série A. Tente novamente mais tarde.",
+                "> ❌ *Erro ao buscar tabela do Brasileirão Série A*\n> 💡 Tente novamente em instantes",
               );
             }
           }
@@ -10930,112 +11228,197 @@ ___-________-_____
           {
             try {
               reply(Res_Aguarde);
-              const anoAtual = new Date().getFullYear();
-              let dados = null;
+              const standings = await fetchBrasileiraoStandings("B");
 
-              for (const ano of [anoAtual, anoAtual - 1]) {
-                const res = await axios.get(
-                  `https://www.thesportsdb.com/api/v1/json/3/lookuptable.php?l=4404&s=${ano}`,
-                  { timeout: 15000 },
-                );
-                if (res.data?.table && res.data.table.length > 0) {
-                  dados = res.data.table;
-                  break;
-                }
-              }
-
-              if (!dados || dados.length === 0) {
+              if (!standings || !standings.teams?.length) {
                 return reply(
-                  "⚠️ Tabela do Brasileirão Série B ainda não disponível para esta temporada.",
+                  "> ⚠️ *Tabela do Brasileirão Série B indisponível no momento*\n> 💡 Tente novamente em alguns instantes"
                 );
               }
 
-              // Buscar badges em alta qualidade
-              let badgeMap = {};
-              try {
-                const teamsRes = await axios.get(
-                  "https://www.thesportsdb.com/api/v1/json/3/search_all_teams.php?l=Brazilian%20Serie%20B",
-                  { timeout: 10000 },
-                );
-                if (teamsRes.data?.teams) {
-                  for (const team of teamsRes.data.teams) {
-                    const hqBadge = team.strBadge
-                      ? team.strBadge.replace(/\/(tiny|small|medium)$/i, "")
-                      : "";
-                    badgeMap[team.strTeam.toLowerCase()] = hqBadge;
-                  }
-                }
-              } catch (e) { }
+              const txt = formatStandingsMessage(standings, {
+                prefix,
+                botName: NomeDoBot,
+              });
 
-              // Badge do líder em alta qualidade
-              let imgLider = "";
-              const liderNome = dados[0].strTeam.toLowerCase();
-              if (badgeMap[liderNome]) {
-                imgLider = badgeMap[liderNome];
+              const imgLider = standings.leaderLogo;
+              if (imgLider) {
+                await conn
+                  .sendMessage(
+                    from,
+                    { image: { url: imgLider }, caption: txt },
+                    { quoted: info },
+                  )
+                  .catch(() => reply(txt));
               } else {
-                imgLider = dados[0].strBadge
-                  ? dados[0].strBadge.replace(/\/(tiny|small|medium)$/i, "")
-                  : "https://www.thesportsdb.com/images/media/league/badge/iup20h1718116940.png";
+                await reply(txt);
               }
-
-              const temporada = dados[0].strSeason || anoAtual;
-              let txt = `⚽🏆 *BRASILEIRÃO SÉRIE B ${temporada}* 🏆⚽\n`;
-              txt += `━━━━━━━━━━━━━━━━━━━━━━━━\n`;
-              txt += `📊 *Classificação Atualizada*\n\n`;
-
-              const getEmoji = (pos) => {
-                if (pos <= 4) return "🟢"; // Acesso à Série A
-                if (pos >= 17) return "🔴"; // Rebaixamento
-                return "⚪";
-              };
-
-              const totalTimes = Math.min(dados.length, 20);
-              for (let i = 0; i < totalTimes; i++) {
-                const t = dados[i];
-                const pos = Number(t.intRank);
-                const emoji = getEmoji(pos);
-                const posStr = String(pos).padStart(2, " ");
-                const pts = String(t.intPoints || 0).padStart(2, " ");
-                const jgs = t.intPlayed || 0;
-                const vit = t.intWin || 0;
-                const emp = t.intDraw || 0;
-                const der = t.intLoss || 0;
-                const gf = t.intGoalsFor || 0;
-                const gc = t.intGoalsAgainst || 0;
-                const sg =
-                  Number(t.intGoalDifference) >= 0
-                    ? `+${t.intGoalDifference}`
-                    : `${t.intGoalDifference}`;
-
-                let nomeExtra = "";
-                if (pos === 1) nomeExtra = " 👑";
-                else if (pos === 2) nomeExtra = " 🥈";
-                else if (pos === 3) nomeExtra = " 🥉";
-
-                txt += `${emoji} *${posStr}°* │ *${t.strTeam}*${nomeExtra}\n`;
-                txt += `       *${pts}pts* │ ${jgs}J ${vit}V ${emp}E ${der}D │ ${gf}:${gc} (${sg})\n`;
-
-                if (pos === 4) txt += `   ┈┈┈ ⬆️ *Acesso Série A* ┈┈┈\n`;
-                else if (pos === 16) txt += `   ┈┈┈ ⚠️ *Z. Rebaixamento* ┈┈┈\n`;
-              }
-
-              txt += `\n━━━━━━━━━━━━━━━━━━━━━━━━\n`;
-              txt += `🟢 Acesso à Série A  🔴 Rebaixamento\n`;
-              txt += `📅 ${dados[0].dateUpdated?.split(" ")[0] || "—"}\n`;
-              txt += `🏟️ ${totalTimes} clubes │ *${NomeDoBot}*`;
-
-              conn
-                .sendMessage(
-                  from,
-                  { image: { url: imgLider }, caption: txt },
-                  { quoted: info },
-                )
-                .catch(() => reply(txt));
             } catch (e) {
               console.error("[BRASILEIRAO-B]", e.message || e);
               return reply(
-                "❌ Erro ao buscar tabela do Brasileirão Série B. Tente novamente mais tarde.",
+                "> ❌ *Erro ao buscar tabela do Brasileirão Série B*\n> 💡 Tente novamente em instantes",
               );
+            }
+          }
+          break;
+
+        // ── Próximos jogos da Série A (abertos para votação) ──
+        case "jogosa":
+        case "proximosjogos":
+        case "jogosbrasileirao":
+        case "rodadaa":
+        case "rodadabrs":
+          {
+            try {
+              reply(Res_Aguarde);
+              const matchesData = await fetchSerieAMatches();
+              const txt = formatUpcomingMatchesMessage(matchesData, from, { prefix });
+              await reply(txt);
+            } catch (e) {
+              console.error("[BRASILEIRAO-JOGOS]", e.message || e);
+              return reply("> ❌ *Erro ao buscar próximos jogos da Série A*\n> 💡 Tente novamente em instantes");
+            }
+          }
+          break;
+
+        // ── Votar no resultado de um próximo jogo da Série A (ou criar enquete nativa) ──
+        case "palpite":
+        case "palpitea":
+        case "votarjogo":
+        case "votarbr":
+        case "enquetejogo":
+          {
+            if (!isGroup) return reply(Res_SoGrupo);
+            try {
+              const rawArgs = String(q || "").trim().split(/\s+/).filter(Boolean);
+              const isPollShortcut = command === "enquetejogo";
+
+              if (!rawArgs.length) {
+                return reply(
+                  `> 🗳️ *Votação — Brasileirão Série A*\n` +
+                  `> • Veja os jogos: \`${prefix}jogosa\`\n` +
+                  `> • Vote: \`${prefix}palpite 1 casa\` _(ou \`empate\` / \`fora\` / nome do time)_\n` +
+                  `> • Placar exato (+5 pts): \`${prefix}palpite 1 2x1\`\n` +
+                  `> • Enquete no grupo: \`${prefix}palpite enquete 1\`\n` +
+                  `> • Parcial / Ranking: \`${prefix}palpites\` · \`${prefix}bolao\``
+                );
+              }
+
+              const matchesData = await fetchSerieAMatches();
+              const upcoming = (matchesData?.upcoming || []).slice(0, 10);
+              if (!upcoming.length) {
+                return reply("> ℹ️ *Nenhum próximo jogo da Série A disponível para votação no momento.*");
+              }
+
+              // Modo enquete nativa do WhatsApp: !palpite enquete <nº> ou !enquetejogo <nº>
+              if (isPollShortcut || /^enquete$/i.test(rawArgs[0])) {
+                const numStr = isPollShortcut ? rawArgs[0] : rawArgs[1];
+                const idx = parseInt(String(numStr || "1").replace("#", ""), 10) - 1;
+                const match = upcoming[idx];
+                if (!match) {
+                  return reply(`> ⚠️ Jogo inválido! Escolha de *1* a *${upcoming.length}* _(veja com \`${prefix}jogosa\`)_.`);
+                }
+                const pollPayload = buildPollPayloadForMatch(match);
+                await conn.sendMessage(from, pollPayload, { quoted: info });
+                break;
+              }
+
+              const idx = parseInt(String(rawArgs[0] || "").replace("#", ""), 10) - 1;
+              const match = upcoming[idx];
+              if (!match) {
+                return reply(`> ⚠️ Jogo inválido! Escolha um número de *1* a *${upcoming.length}* _(veja com \`${prefix}jogosa\`)_.`);
+              }
+
+              const choiceArg = rawArgs.slice(1).join(" ").trim();
+              if (!choiceArg) {
+                return reply(
+                  `> ⚠️ Informe seu palpite para *${match.home.shortName} × ${match.away.shortName}*!\n` +
+                  `> 💡 Ex.: \`${prefix}palpite ${idx + 1} casa\`, \`empate\`, \`fora\` ou \`2x1\``
+                );
+              }
+
+              const _voteMention = resolveMentionForMember(
+                sender,
+                groupMembers,
+                senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null,
+              );
+              const _voteUserKey = _voteMention.phoneNumber || extractNumber(sender) || sender;
+              const voteRes = registerMatchVote({
+                groupId: from,
+                userId: _voteUserKey,
+                userName: pushname || _voteMention.display,
+                match,
+                rawChoice: choiceArg,
+              });
+
+              if (!voteRes.ok) {
+                return reply(`> ⚠️ ${voteRes.error}`);
+              }
+
+              const chosenLabel =
+                voteRes.choice === "home"
+                  ? `🏠 Vitória *${match.home.shortName}*`
+                  : voteRes.choice === "away"
+                    ? `✈️ Vitória *${match.away.shortName}*`
+                    : `🤝 *Empate*`;
+              const scoreTxt = voteRes.score ? ` · Placar: *${voteRes.score}*` : "";
+              const s = voteRes.summary;
+
+              await conn.sendMessage(
+                from,
+                {
+                  text:
+                    `> ✅ *${voteRes.updated ? "Voto atualizado" : "Voto registrado"}!* — @${_voteMention.display}\n` +
+                    `> ⚽ *${match.home.shortName} × ${match.away.shortName}*\n` +
+                    `> 🎯 Palpite: ${chosenLabel}${scoreTxt}\n` +
+                    `> 📊 Parcial (${s.total} voto${s.total > 1 ? "s" : ""}): 🏠 ${s.homePct}% · 🤝 ${s.drawPct}% · ✈️ ${s.awayPct}%`,
+                  mentions: [_voteMention.mentionJid],
+                },
+                { quoted: info },
+              );
+            } catch (e) {
+              console.error("[BRASILEIRAO-PALPITE]", e.message || e);
+              return reply("> ❌ *Erro ao registrar voto*\n> 💡 Tente novamente");
+            }
+          }
+          break;
+
+        // ── Parcial de votos do grupo ──
+        case "palpites":
+        case "votosjogos":
+        case "parcialjogos":
+          {
+            if (!isGroup) return reply(Res_SoGrupo);
+            try {
+              const matchesData = await fetchSerieAMatches();
+              const txt = formatGroupVotesMessage(matchesData, from, { prefix });
+              await reply(txt);
+            } catch (e) {
+              console.error("[BRASILEIRAO-PALPITES]", e.message || e);
+              return reply("> ❌ *Erro ao consultar parcial de votos*");
+            }
+          }
+          break;
+
+        // ── Apurar resultados finalizados & Ranking do Bolão do grupo ──
+        case "bolao":
+        case "apurarjogos":
+        case "rankingpalpites":
+        case "rankingbolao":
+          {
+            if (!isGroup) return reply(Res_SoGrupo);
+            try {
+              reply(Res_Aguarde);
+              const matchesData = await fetchSerieAMatches({ force: true });
+              const settled = settleGroupMatches({
+                groupId: from,
+                finishedMatches: matchesData?.finished || [],
+              });
+              const txt = formatBolaoRankingMessage(settled, { prefix });
+              await reply(txt);
+            } catch (e) {
+              console.error("[BRASILEIRAO-BOLAO]", e.message || e);
+              return reply("> ❌ *Erro ao apurar ranking do bolão*");
             }
           }
           break;
@@ -15757,109 +16140,93 @@ vota em quem mandou melhor! 🏆
         case "statusgold":
         case "statusgolds":
         case "golds":
-        case "consultargold":
+        case "consultargold": {
+          if (!isGroup) return reply(Res_SoGrupo);
           if (!IS_sistemGold)
             return reply(
-              `Só é possível utilizar este comando ativando o sistema de Golds\nExemplo: ${prefix}modogold 1`,
+              `> 🚫 *Sistema Gold desativado*\n> 💡 Ative com \`${prefix}modogold\``,
             );
-          if (!isGroup) return reply(Res_SoGrupo);
+          const U_N = menc_os2 || sender;
           if (command == "consultargold") {
-            ConsultarGold(IS_sistemGold, menc_os2);
-          } else {
-            var U_N = menc_os2 || sender;
-            var Ch = dataGp[0].Chances;
-            var Ch_ = Ch[Ch.findIndex((i) => i.id === U_N)];
-            let Blue = "";
-            let Devendo = "";
-            let _mentionsArr = [U_N];
-            Ch.forEach((a) => {
-              if (JSON.stringify(a.ChanceR).includes(U_N)) {
-                Blue += `│  ⚔️ @${a.id.split("@")[0]}\n`;
-                _mentionsArr.push(a.id);
-              }
-            });
-            rggold[ID_G_GOLD].usus.forEach(function (a, b) {
-              if (a?.emp_G && JSON.stringify(a.emp_G).includes(U_N)) {
-                Devendo += `│  💳 @${a.id.split("@")[0]} ─ ${a.emp_G[0].Golds}G\n`;
-                _mentionsArr.push(a.id);
-              }
-            });
-            var quiz = Ch_?.quiz?.find((i) => i)?.errou;
-            var quiz2 = Ch_?.quiz?.find((i) => i)?.acertou;
-            var FCLT_G = rggold[ID_G_GOLD].usus.find((i) => i.id === U_N);
-
-            let _devendoTxt = "│  ✅ Ninguém";
-            if (FCLT_G?.emp_G && FCLT_G?.emp_G.length > 0) {
-              _devendoTxt = `│  💳 @${FCLT_G.emp_G[0].id.split("@")[0]} ─ ${FCLT_G.emp_G[0].Golds}G`;
-              _mentionsArr.push(FCLT_G.emp_G[0].id);
-            }
-
-            let _statusTxt = `│
-│  🪙 *STATUS GOLD*
-├──────────────
-│
-│  👤 @${U_N.split("@")[0]}
-│  💰 Saldo: *${FCLT_G?.Golds || 0}* Golds
-│  🛡️ Escudo: ${Ch_?.Escudo?.length > 0 ? "✅ Ativo" : "❌ Sem"}
-│
-├── 🎮 *CHANCES DIÁRIAS* ──
-│
-│  ⛏️ Minerar: *${Ch_?.ChanceG || 0}*/3
-│  ⚔️ Roubar: *${Ch_?.ChanceR?.length || 0}*/5
-│  🎯 Vingança: *${Ch_?.Vinganca || 0}*/1
-│  🎰 Cassino: *${Ch_?.cassino || 0}*/5
-│  🎡 Roleta: ${Ch_?.roletadasorte ? "*1*/1" : "*0*/1"}
-│  🔢 Quiz: *${!Ch_?.quiz?.length > 0
-                ? "0"
-                : quiz2 === 2
-                  ? "2"
-                  : quiz === 2
-                    ? "2"
-                    : quiz === 1 && quiz2 === 1
-                      ? "1"
-                      : quiz2 === 1 && quiz === 0
-                        ? "1"
-                        : quiz === 1 && quiz2 === 0
-                          ? "1"
-                          : "0"
-              }*/2
-│  🍺 Cachaça: *${Ch_?.Cachaca || 0}*/1
-│  📊 Apostas: *${Ch_?.ChanceAp || 0}*/15
-│
-├── 💳 *DÍVIDAS* ──
-│
-│  📤 Devendo a:
-${_devendoTxt}
-│
-│  📥 Te devem:
-${Devendo || "│  ✅ Ninguém"}
-│
-│  📋 Te roubaram:
-${Blue || "│  ✅ Ninguém"}
-├──────────────
-│  💡 *${prefix}menugold* ─ Ver comandos`;
-
-            conn.sendMessage(
-              from,
-              {
-                text: _statusTxt,
-                mentions: _mentionsArr,
-              },
-              { quoted: info },
-            );
+            ConsultarGold(IS_sistemGold, U_N);
+            break;
           }
-          break;
+          const _stMention = resolveMentionForMember(
+            U_N,
+            groupMembers,
+            U_N === sender && senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null,
+          );
+          const _gpGoldSt = _ensureGoldGroup();
+          const FCLT_G = _ensureGoldUser(U_N);
+          const Ch = Array.isArray(dataGp[0]?.Chances) ? dataGp[0].Chances : [];
+          const Ch_ = _ensureChanceUser(U_N);
 
-        case "zerarrankgold":
-        case "zerarrankgolds":
-          if (!isGroup) return reply(Res_SoGrupo);
-          if (!SoDono) return reply(Res_SoDono);
-          rggold.splice(ID_G_GOLD, 1);
-          Goldrgs(rggold);
-          reply(
-            `│\n│  🚨 *RANK ZERADO!*\n├──────────────\n│  🗑️ Todos os Golds e dados dos\n│  usuários foram resetados!\n│  _Começando do zero..._ 🔄`,
+          let Blue = "";
+          let Devendo = "";
+          const _mentionsArr = [_stMention.mentionJid];
+          Ch.forEach((a) => {
+            if (a?.ChanceR && JSON.stringify(a.ChanceR).includes(U_N)) {
+              const rm = resolveMentionForMember(a.id, groupMembers);
+              Blue += `> ⚔️ @${rm.display}\n`;
+              _mentionsArr.push(rm.mentionJid);
+            }
+          });
+          (_gpGoldSt.usus || []).forEach((a) => {
+            if (a?.emp_G && JSON.stringify(a.emp_G).includes(U_N)) {
+              const dm = resolveMentionForMember(a.id, groupMembers);
+              Devendo += `> 💳 @${dm.display} ─ ${a.emp_G[0]?.Golds || 0}G\n`;
+              _mentionsArr.push(dm.mentionJid);
+            }
+          });
+
+          const quizObj = Array.isArray(Ch_?.quiz) ? Ch_.quiz[0] : null;
+          const quizTotal = Math.min(2, (Number(quizObj?.acertou) || 0) + (Number(quizObj?.errou) || 0));
+
+          let _devendoTxt = "> ✅ Ninguém";
+          if (FCLT_G?.emp_G?.length > 0 && FCLT_G.emp_G[0]?.id) {
+            const credM = resolveMentionForMember(FCLT_G.emp_G[0].id, groupMembers);
+            _devendoTxt = `> 💳 @${credM.display} ─ ${FCLT_G.emp_G[0].Golds || 0}G`;
+            _mentionsArr.push(credM.mentionJid);
+          }
+
+          const _walletVal = Number(FCLT_G?.Golds) || 0;
+          const _bankVal = Number(FCLT_G?.Banco) || 0;
+          const _statusTxt =
+            `🪙 *STATUS GOLD* — @${_stMention.display}\n\n` +
+            `> 💰 Carteira: *${_walletVal}G* · 🏦 Cofre: *${_bankVal}G*\n` +
+            `> 💎 Patrimônio: *${_walletVal + _bankVal}G* · 🔥 Daily: *${FCLT_G?.dailyStreak || 0}d*\n` +
+            `> 🛡️ Escudo: ${Ch_?.Escudo?.length > 0 ? "✅ Ativo" : "❌ Sem"}\n\n` +
+            `🎮 *Chances Diárias:*\n` +
+            `> ⛏️ Minerar: *${Number(Ch_?.ChanceG) || 0}/3* · 🎣 Pescar: *${Number(Ch_?.ChanceP) || 0}/3*\n` +
+            `> 🎰 Cassino: *${Number(Ch_?.cassino) || 0}/5* · 🎟️ Raspadinha: *${Number(Ch_?.ChanceRasp) || 0}/3*\n` +
+            `> 🎡 Roleta: *${Ch_?.roletadasorte ? 1 : 0}/1* · 🔢 Quiz: *${quizTotal}/2*\n` +
+            `> ⚔️ Roubar: *${Ch_?.ChanceR?.length || 0}/5* · 📊 Apostas: *${Number(Ch_?.ChanceAp) || 0}/15*\n\n` +
+            `💳 *Dívidas & Roubos:*\n` +
+            `• Devendo a:\n${_devendoTxt}\n` +
+            `• Te devem:\n${Devendo || "> ✅ Ninguém"}\n` +
+            `• Te roubaram:\n${Blue || "> ✅ Ninguém"}\n\n` +
+            `> 💡 \`${prefix}menugold\` · \`${prefix}daily\` · \`${prefix}banco\``;
+
+          await conn.sendMessage(
+            from,
+            { text: _statusTxt, mentions: [...new Set(_mentionsArr)] },
+            { quoted: info },
           );
           break;
+        }
+
+        case "zerarrankgold":
+        case "zerarrankgolds": {
+          if (!isGroup) return reply(Res_SoGrupo);
+          if (!SoDono) return reply(Res_SoDono);
+          const _zIdx = rggold.findIndex((i) => i && i.grupo === from);
+          if (_zIdx >= 0) {
+            rggold.splice(_zIdx, 1);
+            Goldrgs(rggold);
+          }
+          reply(`> 🚨 *Rank Gold zerado!*\n> 🗑️ Todos os saldos e cofres deste grupo foram resetados.`);
+          break;
+        }
 
         case "zerarrank":
           if (!isGroup) return reply(Res_SoGrupo);
@@ -15878,107 +16245,86 @@ ${Blue || "│  ✅ Ninguém"}
           break;
 
         case "rankgold":
+        case "topgold": {
           if (!isGroup) return reply(Res_SoGrupo);
           if (!IS_sistemGold)
+            return reply(`> 🚫 *Sistema Gold desativado*\n> 💡 Ative com \`${prefix}modogold\``);
+
+          const _gpRk = _ensureGoldGroup();
+          const uss_ = (_gpRk.usus || []).filter((u) => u && u.id && ((Number(u.Golds) || 0) + (Number(u.Banco) || 0)) >= 0);
+          const rank = [...uss_].sort(
+            (a, b) => ((Number(b.Golds) || 0) + (Number(b.Banco) || 0)) - ((Number(a.Golds) || 0) + (Number(a.Banco) || 0)),
+          );
+
+          const _medalhas = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
+          let _rankTxt = `🏆 *RANKING GOLD — MAIS RICOS*\n\n`;
+          const _rankMent = [];
+          const _maxRank = Math.min(rank.length, 10);
+
+          for (let _ri = 0; _ri < _maxRank; _ri++) {
+            const item = rank[_ri];
+            const rm = resolveMentionForMember(item.id, groupMembers);
+            const _rCh_ = (dataGp[0]?.Chances || []).find((a) => a && a.id === item.id);
+            const _wG = Number(item.Golds) || 0;
+            const _bG = Number(item.Banco) || 0;
+            _rankMent.push(rm.mentionJid);
+            _rankTxt += `> ${_medalhas[_ri] || `${_ri + 1}°`} @${rm.display}\n`;
+            _rankTxt += `>    💰 *${_wG + _bG}G* _(Carteira: ${_wG}G · Cofre: ${_bG}G)_ · 🛡️ ${_rCh_?.Escudo?.length > 0 ? "✅" : "❌"}\n`;
+          }
+          if (_maxRank === 0) _rankTxt += `> _Nenhum participante ainda._\n`;
+          _rankTxt += `\n> 📊 Total: *${rank.length}* participante(s)`;
+
+          await conn.sendMessage(
+            from,
+            { text: _rankTxt, mentions: [...new Set(_rankMent)] },
+            { quoted: info },
+          );
+          break;
+        }
+
+        case "addgold":
+        case "tirargold": {
+          if (!isGroup) return reply(Res_SoGrupo);
+          if (!IS_sistemGold)
+            return reply(`> 🚫 *Sistema Gold desativado*\n> 💡 Ative com \`${prefix}modogold\``);
+          if (!SoDono) return reply(Res_SoDono);
+
+          const _rawAdmG = q.trim();
+          const _valAdmG = _rawAdmG.includes("/")
+            ? _rawAdmG.split("/").slice(1).join("").trim()
+            : _rawAdmG.split(/\s+/).pop();
+          const _qpNum = Math.floor(Number(_valAdmG));
+
+          if (!menc_os2 || !Number.isFinite(_qpNum) || _qpNum <= 0) {
             return reply(
-              `Este comando só pode ser utilizado quando o sistema ${prefix}modogold 1 está ativado.`,
+              `> ⚙️ *Admin Gold*\n> 💡 Use: \`${prefix + command} @usuario/100\` _(ou \`${prefix + command} @usuario 100\`)_`,
             );
-          await LIMPARDOCNT_QUEMJASAIU();
-          var uss_ = rggold[ID_G_GOLD].usus;
-          var groupMemberId = groupMembers.map((a) => a.id);
-          uss_ = uss_.filter((i) => groupMemberId.includes(i.id));
-          Goldrgs(rggold);
-          galo = uss_.map((i) => i);
-          rank = galo.sort((a, b) => (a.Golds < b.Golds ? 0 : -1));
-          ment = [];
-          {
-            const _medalhas = [
-              "🥇",
-              "🥈",
-              "🥉",
-              "4️⃣",
-              "5️⃣",
-              "6️⃣",
-              "7️⃣",
-              "8️⃣",
-              "9️⃣",
-              "🔟",
-            ];
-            let _rankTxt = `│\n│  🏆 *RANKING DE GOLDS*\n├──────────────\n│\n`;
-            const _rankMent = [];
-            const _maxRank = Math.min(uss_.length, 10);
-            for (let _ri = 0; _ri < _maxRank; _ri++) {
-              if (rank[_ri]?.id) {
-                const _rCh = dataGp[0]?.Chances;
-                const _rCh_ =
-                  _rCh[_rCh.findIndex((a) => a.id === rank[_ri].id)];
-                // Resolver LID → número real
-                let _rgJid = rank[_ri].id;
-                let _rgNum = _rgJid.split("@")[0];
-                if (_rgNum.length > 15 && groupMembers && groupMembers.length > 0) {
-                  const _rgF = groupMembers.find(p => {
-                    const pLid = (p.lid || "").split("@")[0];
-                    const pId = (p.id || "").split("@")[0];
-                    return pLid === _rgNum || pId === _rgNum;
-                  });
-                  if (_rgF && _rgF.id) {
-                    const _rgReal = _rgF.id.split("@")[0];
-                    if (_rgReal.length <= 15) {
-                      _rgNum = _rgReal;
-                      _rgJid = _rgReal + "@s.whatsapp.net";
-                    }
-                  }
-                }
-                _rankMent.push(_rgJid);
-                _rankTxt += `│  ${_medalhas[_ri] || `${_ri + 1}º`} @${_rgNum}\n`;
-                _rankTxt += `│  💰 *${rank[_ri]?.Golds || 0}*G`;
-                _rankTxt += ` │ 🛡️ ${_rCh_?.Escudo?.length > 0 ? "✅" : "❌"}`;
-                _rankTxt += ` │ ⛏️ ${_rCh_?.ChanceG || 0}/3\n│\n`;
-              }
-            }
-            if (_maxRank === 0)
-              _rankTxt += `│  _Nenhum participante ainda._\n│\n`;
-            _rankTxt += `├──────────────\n│  📊 Total: *${uss_.length}* participante(s)`;
-            conn.sendMessage(
+          }
+
+          const _admGM = resolveMentionForMember(menc_os2, groupMembers);
+          if (command == "addgold") {
+            await S_Sistema.ADD(menc_os2, _qpNum);
+            await conn.sendMessage(
               from,
               {
-                text: _rankTxt,
-                mentions: _rankMent,
+                text: `> ✅ *+${_qpNum} Golds* adicionados para @${_admGM.display} _(Saldo: ${S_Sistema.RS(menc_os2, "Golds")}G)_`,
+                mentions: [_admGM.mentionJid],
+              },
+              { quoted: info },
+            );
+          } else {
+            const removedG = await S_Sistema.RM_CLAMP(menc_os2, _qpNum);
+            await conn.sendMessage(
+              from,
+              {
+                text: `> ❌ *-${removedG} Golds* removidos de @${_admGM.display} _(Saldo: ${S_Sistema.RS(menc_os2, "Golds")}G)_`,
+                mentions: [_admGM.mentionJid],
               },
               { quoted: info },
             );
           }
           break;
-
-        case "addgold":
-        case "tirargold":
-          if (!isGroup) return reply(Res_SoGrupo);
-          if (!IS_sistemGold)
-            return reply(
-              `│\n│  🚫 *SISTEMA DESATIVADO*\n├──────────────\n│  _O sistema Gold está desativado._`,
-            );
-          if (!menc_os2)
-            return reply(
-              `│\n│  ⚙️ *ADMIN GOLD*\n├──────────────\n│  ❌ *Faltou marcar o usuário!*\n│  👉 *Uso:* ${prefix + command} @usuario/100\n│  💡 *Ex:* ${prefix + command} @Membro/50`,
-            );
-          if (!SoDono) return reply(Res_SoDono);
-          var [usu, qp] = q.trim().split("/");
-          if (!q.trim().includes("/") || !Number(qp))
-            return reply(
-              `│\n│  ⚙️ *ADMIN GOLD*\n├──────────────\n│  ❌ *Formato inválido*\n│  👉 *Uso:* ${prefix + command} @usuario/valor\n│  💡 *Ex:* ${prefix + command} @Membro/50`,
-            );
-          if (command == "addgold") {
-            AddGold(IS_sistemGold, Number(qp), menc_os2);
-            reply(
-              `│\n│  ✅ *GOLD ADICIONADO!*\n├──────────────\n│  💰 +${qp} Golds para @${menc_os2.split("@")[0]}`,
-            );
-          } else {
-            TirarGold(IS_sistemGold, Number(qp), menc_os2);
-            reply(
-              `│\n│  ❌ *GOLD REMOVIDO!*\n├──────────────\n│  💸 -${qp} Golds de @${menc_os2.split("@")[0]}`,
-            );
-          }
-          break;
+        }
 
         case "modogold":
         case "sistemgold":
@@ -19670,25 +20016,26 @@ _Remove da lista negra global_
           break;
         }
 
-        // ── Tutorial Anti-Spam ──
+        // ── Tutorial Anti-Spam / Anti-Flood ──
+        case "infospam":
         case "infoantispam":
         case "antispaminfo":
-        case "infoantispan": {
+        case "infoantispan":
+        case "infoantiflood": {
           const _infoAsTxt =
-            `🛡️ *Guia — Anti-Spam Rígido*\n\n` +
-            `> ⚡ *Comandos:* limite estrito de *1 comando a cada ${ANTISPAM_CFG.cmdCooldownMs / 1000}s* por pessoa _(aviso enviado no máx. 1x por minuto; depois bloqueia em silêncio)_\n` +
-            `> 🔗 *Flood de links:* ${ANTISPAM_CFG.linkLimit} links em ${ANTISPAM_CFG.linkWindowMs / 1000}s → apaga e aplica *+1 ADV*\n` +
-            `> 🎬 *Flood de vídeos:* ${ANTISPAM_CFG.videoLimit} vídeos em ${ANTISPAM_CFG.videoWindowMs / 1000}s → apaga e aplica *+1 ADV*\n` +
-            `> 🎭 *Flood de figurinhas:* ${ANTISPAM_CFG.stickerLimit} figurinhas em ${ANTISPAM_CFG.stickerWindowMs / 1000}s _(normais, animadas e c/ áudio)_ → apaga e aplica *+1 ADV*\n` +
-            `> 🖼️ *Flood de mídias:* ${ANTISPAM_CFG.mediaLimit} fotos/áudios/docs em ${ANTISPAM_CFG.mediaWindowMs / 1000}s → apaga e aplica *+1 ADV*\n` +
-            `> 💬 *Flood de mensagens:* ${ANTISPAM_CFG.msgLimit} msgs em ${ANTISPAM_CFG.msgWindowMs / 1000}s _(ou ${ANTISPAM_CFG.repeatLimit} repetidas / ${ANTISPAM_CFG.mixedLimit} mistas)_ → apaga e aplica *+1 ADV*\n` +
-            `> 🔇 *Anti-flood do bot:* após avisar um usuário, novos floods/excessos dele ficam em silêncio por *1 minuto*\n\n` +
-            `*Punições (integradas ao \`${prefix}perfil\` e \`${prefix}advertidos\`):*\n` +
-            `• 1ª vez: Advertência *1/3*\n` +
-            `• 2ª vez: Advertência *2/3*\n` +
-            `• 3ª vez: *BAN automático*\n\n` +
-            `> ✅ ADMs e dono são isentos\n` +
-            `> 🛠️ Ativar/desativar: \`${prefix}antispam\``;
+            `🛡️ *Guia — Anti-Spam & Anti-Flood*\n\n` +
+            `*Cooldown de comandos por membro:*\n` +
+            `> 📋 *Menus:* 1 a cada *${ANTISPAM_CFG.menuCooldownMs / 1000}s* _(evita poluição)_\n` +
+            `> 🎵 *Play / Downloads:* 1 a cada *${ANTISPAM_CFG.playCooldownMs / 1000}s*\n` +
+            `> 🎨 *Figurinhas e básicos:* 1 a cada *${ANTISPAM_CFG.cmdCooldownMs / 1000}s*\n\n` +
+            `*Detecção de Flood (apaga rajada + aplica ADV):*\n` +
+            `> 🔗 *Links:* ${ANTISPAM_CFG.linkLimit} em ${ANTISPAM_CFG.linkWindowMs / 1000}s · 🎬 *Vídeos:* ${ANTISPAM_CFG.videoLimit} em ${ANTISPAM_CFG.videoWindowMs / 1000}s\n` +
+            `> 🎭 *Figurinhas:* ${ANTISPAM_CFG.stickerLimit} em ${ANTISPAM_CFG.stickerWindowMs / 1000}s · 🖼️ *Mídias:* ${ANTISPAM_CFG.mediaLimit} em ${ANTISPAM_CFG.mediaWindowMs / 1000}s\n` +
+            `> 💬 *Mensagens:* ${ANTISPAM_CFG.msgLimit} em ${ANTISPAM_CFG.msgWindowMs / 1000}s _(${ANTISPAM_CFG.repeatLimit} repetidas / ${ANTISPAM_CFG.mixedLimit} mistas)_\n` +
+            `> 🔇 *Anti-flood do bot:* aviso enviado no máx. *1x por minuto* por membro _(depois bloqueia em silêncio)_\n\n` +
+            `*Punições (\`${prefix}perfil\` / \`${prefix}advertidos\`):*\n` +
+            `• 1ª vez: *1/3 ADV* · 2ª vez: *2/3 ADV* · 3ª vez: *BAN automático*\n\n` +
+            `> ✅ ADMs e dono são isentos · Ativar: \`${prefix}antispam\``;
 
           reply(_infoAsTxt);
           break;
@@ -19790,12 +20137,6 @@ _Remove da lista negra global_
         case "roubarfigu":
           if (!isQuotedSticker)
             return reply("𝘐𝘢𝘳𝘲𝘶𝘦 𝘶𝘮𝘢 𝘧𝘪𝘨𝘶𝘳𝘪𝘯𝘩𝘢 𝘱𝘢𝘳𝘢 𝘳𝘰𝘶𝘣𝘢𝘳 𝘴𝘦𝘶 𝘭𝘢𝘥𝘳𝘢̃𝘰𝘻𝘪𝘯𝘩𝘰 😏");
-          // Corrigido para Baileys 7.0+ - usar optional chaining
-          encmediats = await getFileBuffer(
-            info.message?.extendedTextMessage?.contextInfo?.quotedMessage
-              ?.stickerMessage,
-            "sticker",
-          );
           var kls = q;
           var pack = kls.split("/")[0];
           var author2 = kls.split("/")[1];
@@ -19812,6 +20153,26 @@ _Remove da lista negra global_
             );
           reply(Res_Aguarde);
           try {
+            // Localizar a figurinha citada (normal, animada, temporária ou COM ÁUDIO #134)
+            const _rnQuoted = getQuotedMessage(info);
+            const _rnUnwrapped = unwrapMessageContainer(_rnQuoted || {}).unwrapped || {};
+            const _rnStickerMsg =
+              _rnUnwrapped.stickerMessage ||
+              _rnQuoted?.audioStickerMessage?.message?.stickerMessage ||
+              _rnQuoted?.stickerMessage ||
+              null;
+            if (!_rnStickerMsg) {
+              return reply("> ❌ *Não encontrei a figurinha citada*\n> 💡 Responda a figurinha novamente com o comando");
+            }
+            const _rnAudioMsg = _rnStickerMsg.audioMessage || null;
+
+            encmediats = await downloadMediaBuffer(
+              _rnStickerMsg,
+              "sticker",
+              downloadContentFromMessage,
+              { maxBytes: 5 * 1024 * 1024, timeoutMs: 30000 },
+            );
+
             // O sticker já é WebP — não precisa reconverter com ffmpeg.
             // Apenas injeta os metadados EXIF (pack/author) usando node-webpmux.
             const webpmux = require("node-webpmux");
@@ -19841,10 +20202,52 @@ _Remove da lista negra global_
 
             var sti = fs.readFileSync(tmpFileOut);
             fs.unlinkSync(tmpFileOut);
+
+            // Figurinha COM ÁUDIO -> baixa o áudio original e reenvia como figurinha sonora nativa
+            if (_rnAudioMsg && _rnAudioMsg.mediaKey && (_rnAudioMsg.directPath || _rnAudioMsg.url)) {
+              try {
+                const _rnAudioBuf = await downloadMediaBuffer(
+                  _rnAudioMsg,
+                  "audio",
+                  downloadContentFromMessage,
+                  { maxBytes: 10 * 1024 * 1024, timeoutMs: 30000 },
+                );
+                const _rnIsAnimated =
+                  _rnStickerMsg.isAnimated === true ||
+                  sti.includes(Buffer.from("ANMF")) ||
+                  sti.includes(Buffer.from("ANIM"));
+                await sendStickerWithAudio(
+                  conn,
+                  from,
+                  {
+                    webpBuffer: sti,
+                    audioBuffer: _rnAudioBuf,
+                    width: 512,
+                    height: 512,
+                    isAnimated: _rnIsAnimated,
+                    audioDuration: Number(_rnAudioMsg.seconds) || 1,
+                    waveform: _rnAudioMsg.waveform ? Buffer.from(_rnAudioMsg.waveform) : null,
+                  },
+                  { quoted: info },
+                );
+                break;
+              } catch (audioErr) {
+                console.error("[RENAME] Falha ao reenviar com áudio:", audioErr?.message || audioErr);
+                await conn.sendMessage(from, { sticker: sti }, { quoted: info });
+                reply("> ⚠️ *Não consegui manter o áudio dessa figurinha*\n> 💡 Enviei renomeada sem som");
+                break;
+              }
+            }
+
             await conn.sendMessage(from, { sticker: sti }, { quoted: info });
           } catch (err) {
-            console.error("Erro ao criar sticker:", err);
-            reply(`❌️ Erro ao criar sticker: ${err.message}`);
+            console.error("Erro ao criar sticker:", err?.message || err);
+            const _rnCode = err?.code || "";
+            if (_rnCode === "MEDIA_UNAVAILABLE" || _rnCode === "MISSING_CREDENTIALS" || _rnCode === "DECRYPT_ERROR") {
+              reply("> ⚠️ *Não consegui baixar essa figurinha*\n> 💡 Reenvie a figurinha e tente novamente");
+            } else {
+              reply("> ❌ *Não consegui renomear a figurinha*\n> 💡 Tente novamente");
+            }
           }
           break;
 
@@ -23710,224 +24113,185 @@ _→ Áudio enviado todo dia às 14:30_
           }
 
           // ═══════════════════════════════════════════════
-          // 🧠 IA ALEATORY — Sistema com Rate Limit + Fallbacks (Texto)
+          // 🧠 IA ALEATORY — Chat (inclui mensagens temporárias) + Conversa ao marcar @dobot
           // ═══════════════════════════════════════════════
           {
-            const _iaIsText = type === "conversation" || type === "extendedTextMessage";
+            if (!isCmd && !info.key.fromMe) {
+              const _iaProbe = inspectIncomingIaMessage({
+                info,
+                body,
+                botNumber,
+                botLid,
+              });
 
-            if (!isCmd && !info.key.fromMe && _iaIsText) {
-              const _iaAtivado = isGroup ? (dataGp[0]?.iaAleatory === true) : (iaAleatoryPV === true);
+              if (_iaProbe.isText && _iaProbe.text.length > 0) {
+                const _iaAtivado = isGroup
+                  ? dataGp[0]?.iaAleatory === true
+                  : iaAleatoryPV === true;
 
-              if (_iaAtivado) {
-                let _iaText = (budy || "").trim();
-                const _iaTextLow = _iaText.toLowerCase();
+                // 1) Marcar @dobot no grupo -> SEMPRE puxa papo com pergunta aleatória da IA!
+                // 2) Com iaAleatory ativo -> responde no PV, ao chamar "Aleatory" ou ao responder msg do bot
+                const _iaTriggerByMention = isGroup && _iaProbe.mentionedBot;
+                const _iaTriggerByActiveIa =
+                  _iaAtivado &&
+                  ((!isGroup && _iaProbe.text.length > 1) ||
+                    _iaProbe.namedAleatory ||
+                    _iaProbe.repliedToBot);
 
-                const _iaMencionou = _iaText.length > 1 && (!isGroup || /\b(aleatory|aleatori)\b/i.test(_iaTextLow));
-
-                let _iaRespondeuBot = false;
-                if (type === "extendedTextMessage") {
-                  try {
-                    const _iaCtx = info.message?.extendedTextMessage?.contextInfo;
-                    if (_iaCtx?.quotedMessage) {
-                      const _iaQuotedParticipant = _iaCtx.participant || "";
-                      const _iaQuotedNum = _iaQuotedParticipant.split("@")[0].split(":")[0];
-                      _iaRespondeuBot = _iaCtx.fromMe === true ||
-                        _iaQuotedNum === botNumber ||
-                        (botLid && _iaQuotedNum === botLid.split("@")[0]);
-                    }
-                  } catch { }
-                }
-
-                if (_iaMencionou || _iaRespondeuBot) {
-                  // ═══ RATE LIMIT GLOBAL (proteção contra 429) ═══
-                  if (!global._iaRateLimit) global._iaRateLimit = { blocked: false, until: 0, backoff: 60000, activeRequests: 0 };
-                  const _rl = global._iaRateLimit;
-
-                  if (_rl.blocked && Date.now() < _rl.until) {
-                    // Rate limit ativo: ignorar silenciosamente
-                    continue;
-                  }
-
-                  if (_rl.blocked && Date.now() >= _rl.until) {
-                    _rl.blocked = false;
-                    _rl.backoff = 60000;
-                  }
-
-                  if (_rl.activeRequests >= 2) continue;
+                if (_iaTriggerByMention || _iaTriggerByActiveIa) {
+                  if (!global._iaActiveReqs) global._iaActiveReqs = 0;
+                  if (global._iaActiveReqs >= 3) continue;
 
                   if (!global._iaCooldown) global._iaCooldown = new Map();
-                  const _iaCooldownMs = _rl.backoff > 60000 ? 30000 : 15000;
-                  const _iaLast = global._iaCooldown.get(sender) || 0;
+                  const _iaCdKey = `${from}_${sender}`;
+                  const _iaCooldownMs = 5000; // 5s por usuário (responsivo e protegido contra flood)
+                  const _iaLast = global._iaCooldown.get(_iaCdKey) || 0;
                   if (Date.now() - _iaLast < _iaCooldownMs) continue;
-                  global._iaCooldown.set(sender, Date.now());
+                  global._iaCooldown.set(_iaCdKey, Date.now());
 
                   const _iaFrom = from;
                   const _iaSender = sender;
+                  const _iaSenderAlt = senderAlt;
                   const _iaPush = pushname;
                   const _iaIsGroup = isGroup;
                   const _iaInfo = info;
-                  const _iaQuotedCtx = _iaRespondeuBot && type === "extendedTextMessage"
-                    ? info.message?.extendedTextMessage?.contextInfo : null;
+                  const _iaMembers = groupMembers;
+                  const _iaText = _iaProbe.text;
+                  const _iaCleanText = _iaProbe.strippedText || _iaProbe.text;
 
-                  _rl.activeRequests++;
-
-                  const _connReact = global.conn || conn;
-                  // Reação de "pensando" apenas às vezes (40% de chance) para não ser intrusivo
-                  if (Math.random() < 0.4) {
-                    await _connReact.sendMessage(from, { react: { text: "🤔", key: info.key } }).catch(() => { });
-                  }
+                  global._iaActiveReqs += 1;
 
                   setTimeout(async () => {
                     try {
-                      // ═══ VOZ OFICIAL ALEATORY — Áudios pré-gravados (instantâneo, sem API key) ═══
+                      const _connIa = global.conn || conn;
+                      const _gemKey = (() => {
+                        try {
+                          const s = JSON.parse(fs.readFileSync("./dados/settings.json", "utf8"));
+                          return String(s?.gemini_api_key || "").trim();
+                        } catch {
+                          return String(setting?.gemini_api_key || "").trim();
+                        }
+                      })();
+
+                      // ── FLUXO A: Marcou @dobot (só marcação ou oi) -> pergunta aleatória puxada da IA! ──
+                      if (_iaTriggerByMention && _iaProbe.onlyPingOrGreeting) {
+                        const _mUser = resolveMentionForMember(
+                          _iaSender,
+                          _iaMembers,
+                          _iaSenderAlt && !String(_iaSenderAlt).endsWith("@lid") ? _iaSenderAlt : null,
+                        );
+                        const _randQ = await generateRandomMentionQuestion({
+                          groupId: _iaFrom,
+                          userName: _iaPush || _mUser.display,
+                          geminiApiKey: _gemKey,
+                          reqapi,
+                          tokenGpt: nescessario?.TOKEN_GPT || "",
+                        });
+
+                        if (!global._iaMemory) global._iaMemory = new Map();
+                        const _memKey = `${_iaSender}_${_iaFrom}`;
+                        const _hist = global._iaMemory.get(_memKey) || [];
+                        _hist.push({ role: "assistant", content: _randQ });
+                        if (_hist.length > 6) _hist.splice(0, _hist.length - 6);
+                        global._iaMemory.set(_memKey, _hist);
+
+                        await _connIa.sendMessage(
+                          _iaFrom,
+                          {
+                            text: `👋 E aí, @${_mUser.display}!\n\n💬 ${_randQ}`,
+                            mentions: [_mUser.mentionJid],
+                          },
+                          { quoted: _iaInfo },
+                        );
+                        return;
+                      }
+
+                      // ── VOZ OFICIAL ALEATORY (áudios pré-gravados apenas quando NÃO foi marcação @dobot) ──
                       const {
                         matchPresetAudio,
                         shouldReplyWithDynamicAudio,
                         synthesizeGeminiVoice,
                       } = require("./dados/org/funcoes/ia_voz.js");
 
-                      const _presetAud = matchPresetAudio(_iaText);
-                      if (_presetAud) {
-                        const _connAud = global.conn || conn;
-                        await _connAud.sendPresenceUpdate("recording", _iaFrom).catch(() => { });
-                        await sleep(600);
-                        await _connAud.sendMessage(
-                          _iaFrom,
-                          { audio: _presetAud.buffer, mimetype: _presetAud.mimetype, ptt: true },
-                          { quoted: _iaInfo },
-                        );
-                        await _connAud.sendPresenceUpdate("paused", _iaFrom).catch(() => { });
-                        await _connAud.sendMessage(_iaFrom, { react: { text: "", key: _iaInfo.key } }).catch(() => { });
-                        return;
+                      if (!_iaTriggerByMention) {
+                        const _presetAud = matchPresetAudio(_iaText);
+                        if (_presetAud) {
+                          await _connIa.sendPresenceUpdate("recording", _iaFrom).catch(() => { });
+                          await sleep(500);
+                          await _connIa.sendMessage(
+                            _iaFrom,
+                            { audio: _presetAud.buffer, mimetype: _presetAud.mimetype, ptt: true },
+                            { quoted: _iaInfo },
+                          );
+                          await _connIa.sendPresenceUpdate("paused", _iaFrom).catch(() => { });
+                          return;
+                        }
                       }
 
+                      // ── FLUXO B: Conversa normal por chat (ou @dobot + pergunta/assunto) ──
                       if (!global._iaMemory) global._iaMemory = new Map();
-                      const _iaMemKey = _iaSender + "_" + _iaFrom;
+                      const _iaMemKey = `${_iaSender}_${_iaFrom}`;
                       const _iaHist = global._iaMemory.get(_iaMemKey) || [];
 
-                      let _iaQuery = _iaText.replace(/\b(aleatory|aleatori|hey|ei|oi|ola|olá)[,.:!?]?\s*/gi, "").trim();
-                      if (_iaQuery.length < 2) _iaQuery = _iaText;
+                      let _iaQuery = _iaCleanText
+                        .replace(/\b(aleatory|aleatori|hey|ei)[,.:!?]?\s*/gi, "")
+                        .trim();
+                      if (_iaQuery.length < 2) _iaQuery = _iaCleanText;
 
-                      // Contexto da msg citada
-                      if (_iaQuotedCtx && _iaHist.length === 0) {
-                        const _qt = _iaQuotedCtx.quotedMessage?.conversation ||
-                          _iaQuotedCtx.quotedMessage?.extendedTextMessage?.text || "";
-                        if (_qt) _iaHist.push({ role: "assistant", content: _qt });
+                      if (_iaProbe.repliedToBot && _iaProbe.quotedText && _iaHist.length === 0) {
+                        _iaHist.push({ role: "assistant", content: _iaProbe.quotedText });
                       }
 
-                      _iaHist.push({ role: "user", content: _iaQuery });
-                      if (_iaHist.length > 6) _iaHist.splice(0, _iaHist.length - 6);
+                      const _iaSys = _iaTriggerByMention
+                        ? `Você é o Aleatory Bot, assistente gente boa de WhatsApp em pt-BR. Responda o que ${_iaPush || "o amigo"} disse de forma natural e curta (máx. 80 palavras) e termine puxando assunto com uma pergunta aleatória ou ligada ao tema para continuar a conversa. Use emojis com moderação e nunca cite APIs externas.`
+                        : `Você é Aleatory Bot v9.0, assistente de WhatsApp da BronxysHost. Responda em pt-BR, amigável, natural e direto (máx. 140 palavras). Use emojis com moderação. NUNCA diga que usa API externa, Gemini, OpenAI ou Pollinations. Seu nome é Aleatory. Usuário: ${_iaPush || "amigo"}. ${_iaIsGroup ? "Chat de grupo." : "Chat privado."}`;
 
-                      const _iaSys = `Você é Aleatory Bot v9.0, assistente de WhatsApp da BronxysHost. Responda em pt-BR, amigável, direto (máx 150 palavras). Use emojis com moderação. NUNCA diga que usa API externa, Gemini, OpenAI ou Pollinations. Seu nome é Aleatory. Usuário: ${_iaPush || "amigo"}. ${_iaIsGroup ? "Chat de grupo." : "Chat privado."}`;
+                      let _iaReply = await generateIaTextReply({
+                        systemPrompt: _iaSys,
+                        history: _iaHist,
+                        userPrompt: _iaQuery,
+                        geminiApiKey: _gemKey,
+                        reqapi,
+                        tokenGpt: nescessario?.TOKEN_GPT || "",
+                      });
 
-                      let _iaReply = "";
-
-                      // ═══ TENTATIVA 1: POLLINATIONS ═══
-                      try {
-                        const _polRes = await axios.post("https://text.pollinations.ai/v1/chat/completions", {
-                          messages: [{ role: "system", content: _iaSys }, ..._iaHist],
-                          model: "openai",
-                          jsonMode: false,
-                          seed: Math.floor(Math.random() * 99999),
-                        }, {
-                          headers: { "Content-Type": "application/json" },
-                          timeout: 25000,
-                        });
-                        if (_polRes?.data?.choices?.[0]?.message?.content) {
-                          _iaReply = _polRes.data.choices[0].message.content;
-                        }
-                      } catch (_e1) {
-                        const _statusCode = _e1?.response?.status;
-                        if (_statusCode === 429) {
-                          _rl.blocked = true;
-                          _rl.until = Date.now() + _rl.backoff;
-                          _rl.backoff = Math.min(_rl.backoff * 2, 300000);
-                        }
-                      }
-
-                      // ═══ TENTATIVA 2: GEMINI ═══
-                      if (!_iaReply) {
-                        try {
-                          const _gemKey = setting?.gemini_api_key || "";
-                          if (_gemKey && _gemKey.length > 10) {
-                            const _gemContents = [
-                              { role: "user", parts: [{ text: _iaSys }] },
-                              { role: "model", parts: [{ text: "Entendido!" }] },
-                            ];
-                            for (const h of _iaHist) {
-                              _gemContents.push({ role: h.role === "user" ? "user" : "model", parts: [{ text: h.content }] });
-                            }
-                            const _gemRes = await axios.post(
-                              `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${_gemKey}`,
-                              { contents: _gemContents },
-                              { headers: { "Content-Type": "application/json" }, timeout: 15000 }
-                            );
-                            const _gemText = _gemRes?.data?.candidates?.[0]?.content?.parts?.[0]?.text;
-                            if (_gemText && _gemText.length > 1) {
-                              _iaReply = _gemText.trim();
-                            }
-                          }
-                        } catch (_eGem) { }
-                      }
-
-                      // ═══ TENTATIVA 3: POLLINATIONS modelo alternativo ═══
-                      if (!_iaReply) {
-                        try {
-                          const _pol2Res = await axios.post("https://text.pollinations.ai/v1/chat/completions", {
-                            messages: [{ role: "system", content: _iaSys }, ..._iaHist],
-                            model: "mistral",
-                            jsonMode: false,
-                            seed: Math.floor(Math.random() * 99999),
-                          }, {
-                            headers: { "Content-Type": "application/json" },
-                            timeout: 25000,
-                          });
-                          if (_pol2Res?.data?.choices?.[0]?.message?.content) {
-                            _iaReply = _pol2Res.data.choices[0].message.content;
-                          }
-                        } catch (_ePol2) { }
-                      }
-
-                      // ═══ TENTATIVA 4: SIMI LOCAL ═══
+                      // Último fallback (simih local ou pergunta conversacional se foi @dobot)
                       if (!_iaReply) {
                         try {
                           const _simiLocal = await simih(_iaQuery);
-                          if (_simiLocal && _simiLocal.length > 0) {
-                            _iaReply = _simiLocal;
+                          if (_simiLocal && String(_simiLocal).trim().length > 0) {
+                            _iaReply = String(_simiLocal).trim();
                           }
                         } catch { }
                       }
 
-                      // ═══ ENVIAR RESPOSTA ═══
+                      if (!_iaReply && _iaTriggerByMention) {
+                        _iaReply = await generateRandomMentionQuestion({
+                          groupId: _iaFrom,
+                          userName: _iaPush || "amigo",
+                          geminiApiKey: "",
+                        });
+                      }
+
                       if (!_iaReply) {
-                        // Sem resposta: ignorar silenciosamente ou reagir com emoji de dúvida (30% de chance)
-                        if (Math.random() < 0.3) {
-                          const _conn = global.conn || conn;
-                          await _conn.sendMessage(_iaFrom, { react: { text: "🤷", key: _iaInfo.key } }).catch(() => { });
-                        } else {
-                          // Remover reação de "pensando" se houver
-                          const _conn = global.conn || conn;
-                          await _conn.sendMessage(_iaFrom, { react: { text: "", key: _iaInfo.key } }).catch(() => { });
-                        }
+                        console.warn(`[IA-ALEATORY] Todos os provedores falharam para: "${_iaQuery.slice(0, 50)}"`);
                         return;
                       }
 
                       if (_iaReply.length > 3000) _iaReply = _iaReply.slice(0, 3000) + "...";
 
+                      _iaHist.push({ role: "user", content: _iaQuery });
                       _iaHist.push({ role: "assistant", content: _iaReply });
                       if (_iaHist.length > 6) _iaHist.splice(0, _iaHist.length - 6);
                       global._iaMemory.set(_iaMemKey, _iaHist);
 
-                      const _conn = global.conn || conn;
                       let _sentAsVoice = false;
-
-                      // Se o usuário pediu áudio ou na chance espontânea (20%), sintetiza com a voz Orus (Gemini TTS)
-                      if (shouldReplyWithDynamicAudio(_iaText, _iaReply)) {
+                      if (!_iaTriggerByMention && shouldReplyWithDynamicAudio(_iaText, _iaReply)) {
                         try {
-                          await _conn.sendPresenceUpdate("recording", _iaFrom).catch(() => { });
+                          await _connIa.sendPresenceUpdate("recording", _iaFrom).catch(() => { });
                           const _dynAud = await synthesizeGeminiVoice(_iaReply);
                           if (_dynAud) {
-                            await _conn.sendMessage(
+                            await _connIa.sendMessage(
                               _iaFrom,
                               { audio: _dynAud.buffer, mimetype: _dynAud.mimetype, ptt: true },
                               { quoted: _iaInfo },
@@ -23935,23 +24299,18 @@ _→ Áudio enviado todo dia às 14:30_
                             _sentAsVoice = true;
                           }
                         } catch { }
-                        await _conn.sendPresenceUpdate("paused", _iaFrom).catch(() => { });
+                        await _connIa.sendPresenceUpdate("paused", _iaFrom).catch(() => { });
                       }
 
                       if (!_sentAsVoice) {
-                        await _conn.sendMessage(_iaFrom, { text: _iaReply }, { quoted: _iaInfo });
+                        await _connIa.sendMessage(_iaFrom, { text: _iaReply }, { quoted: _iaInfo });
                       }
-                      await _conn.sendMessage(_iaFrom, { react: { text: "", key: _iaInfo.key } }).catch(() => { });
                     } catch (e) {
-                      // Erro: ignorar silenciosamente, apenas limpar reação
-                      try {
-                        const _conn = global.conn || conn;
-                        await _conn.sendMessage(_iaFrom, { react: { text: "", key: _iaInfo.key } }).catch(() => { });
-                      } catch { }
+                      console.error("[IA-ALEATORY] Erro:", e?.message || e);
                     } finally {
-                      _rl.activeRequests = Math.max(0, _rl.activeRequests - 1);
+                      global._iaActiveReqs = Math.max(0, (global._iaActiveReqs || 1) - 1);
                     }
-                  }, 0);
+                  }, 300);
                 }
               }
             }

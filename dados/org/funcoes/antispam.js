@@ -3,9 +3,14 @@
 const { unwrapMessageContainer, isStickerMessage } = require("./wa_adapter.js");
 
 const DEFAULT_CONFIG = {
-  // ── 1) Limite RÍGIDO de comandos: 1 comando a cada 5s por pessoa ──
+  // ── 1) Cooldowns por categoria de comando (por membro) ──
+  // Comandos de figurinhas e comandos básicos: 5s
   cmdCooldownMs: 5000,
-  // Aviso de "aguarde 5s" enviado no máximo 1x por usuário a cada 1 minuto (depois bloqueia em silêncio)
+  // Menus (evita poluição no grupo): 30s por membro
+  menuCooldownMs: 30000,
+  // Play / downloads de música e vídeo: 30s por membro
+  playCooldownMs: 30000,
+  // Aviso de cooldown enviado no máximo 1x por usuário a cada 1 minuto (depois bloqueia em silêncio)
   cmdNoticeCooldownMs: 60000,
 
   // ── 2) Flood por categoria -> apaga rajada + aplica ADV (3/3 = BAN) ──
@@ -154,6 +159,44 @@ function pruneStaleStates(now, cfg = DEFAULT_CONFIG) {
   }
 }
 
+const MENU_COMMANDS = new Set([
+  "help",
+  "ajuda",
+  "comandos",
+  "infogold",
+  "infofig",
+  "infofigaudio",
+  "infoantispam",
+  "infospam",
+  "infoantispan",
+  "infoantiflood",
+  "novidades",
+]);
+
+const PLAY_COMMANDS = new Set([
+  "ytmp3",
+  "ytmp4",
+  "tiktok",
+  "tiktok_audio",
+  "instagram",
+  "insta_audio",
+  "facebook",
+  "face_audio",
+  "spotify",
+  "sound",
+  "kwai",
+  "twitter",
+  "twitter_audio",
+]);
+
+function classifyCommandCooldownTier(commandName) {
+  const cmd = normalizeShortText(String(commandName || "")).replace(/\s+/g, "");
+  if (!cmd) return "basic";
+  if (cmd.startsWith("menu") || MENU_COMMANDS.has(cmd)) return "menu";
+  if (cmd.startsWith("play") || PLAY_COMMANDS.has(cmd)) return "play";
+  return "basic";
+}
+
 function getOrCreateState(stateKey, now, cfg = DEFAULT_CONFIG) {
   pruneStaleStates(now, cfg);
   let st = _userStates.get(stateKey);
@@ -161,6 +204,8 @@ function getOrCreateState(stateKey, now, cfg = DEFAULT_CONFIG) {
     st = {
       events: [], // [{ ts, category, key, normText }]
       cmdCooldownUntil: 0,
+      menuCooldownUntil: 0,
+      playCooldownUntil: 0,
       cmdNoticeMutedUntil: 0,
       floodNoticeMutedUntil: 0,
       floodGraceUntil: 0,
@@ -225,6 +270,7 @@ function evaluateAntiSpam({
   groupId,
   userKey,
   isCmd = false,
+  command = "",
   isSticker = false,
   messageObj = null,
   text = "",
@@ -237,13 +283,27 @@ function evaluateAntiSpam({
   const stateKey = `${groupId}_${userKey}`;
   const st = getOrCreateState(stateKey, now, cfg);
 
-  // ── 1) Proteção RÍGIDA de comandos: 1 comando a cada 5s por pessoa (aviso no máx. 1x por minuto) ──
+  // ── 1) Cooldown por categoria de comando: Menus 30s · Play/Downloads 30s · Figurinhas/Básicos 5s ──
   if (isCmd) {
-    if (now < st.cmdCooldownUntil) {
-      const remainingSec = Math.max(
-        1,
-        Math.ceil((st.cmdCooldownUntil - now) / 1000)
+    const tier = classifyCommandCooldownTier(command);
+    const tierUntil =
+      tier === "menu"
+        ? st.menuCooldownUntil
+        : tier === "play"
+          ? st.playCooldownUntil
+          : 0;
+    const activeUntil = Math.max(st.cmdCooldownUntil, tierUntil);
+
+    if (now < activeUntil) {
+      const blockedByTier = tierUntil > st.cmdCooldownUntil ? tier : "basic";
+      const tierCooldownSec = Math.ceil(
+        (blockedByTier === "menu"
+          ? cfg.menuCooldownMs
+          : blockedByTier === "play"
+            ? cfg.playCooldownMs
+            : cfg.cmdCooldownMs) / 1000
       );
+      const remainingSec = Math.max(1, Math.ceil((activeUntil - now) / 1000));
       const shouldNotify =
         now >= st.cmdNoticeMutedUntil && canSendGroupNotice(groupId, now, cfg);
       if (shouldNotify) {
@@ -251,14 +311,18 @@ function evaluateAntiSpam({
       }
       return {
         action: "cmd_cooldown",
+        tier: blockedByTier,
+        tierCooldownSec,
         remainingSec,
         shouldNotify,
         blockCommand: true,
       };
     }
 
-    // 1º comando liberado -> inicia imediatamente o cooldown de 5s (sem resetar o silêncio de 1 min do aviso)
+    // Comando liberado -> inicia cooldown geral (5s) + cooldown específico de menu/play (30s)
     st.cmdCooldownUntil = now + cfg.cmdCooldownMs;
+    if (tier === "menu") st.menuCooldownUntil = now + cfg.menuCooldownMs;
+    else if (tier === "play") st.playCooldownUntil = now + cfg.playCooldownMs;
     return { action: "allow" };
   }
 
@@ -418,6 +482,7 @@ module.exports = {
   DEFAULT_CONFIG,
   containsLink,
   classifyAntiSpamMessage,
+  classifyCommandCooldownTier,
   isIgnoredForAntiSpam,
   evaluateAntiSpam,
   resetAntiSpamState,

@@ -328,36 +328,55 @@ const alteradores = (prefix, sender) => {
 `;
 };
 
-const menugold = (prefix, sender) => {
-  return `
-╭─「 ⭐ *sɪsᴛᴇᴍᴀ ɢᴏʟᴅ* ⭐ 」─╮
-│ 👤 @${sender.split("@")[0]}
-╰─────────────────╯
+const menugold = (prefix, sender, stats = {}) => {
+  const display = stats.display || String(sender || "").split("@")[0];
+  const wallet = Number(stats.wallet || 0);
+  const bank = Number(stats.bank || 0);
+  const total = wallet + bank;
+  const streak = Number(stats.streak || 0);
 
-╭─「 🎄 ᴄᴏᴍᴀɴᴅᴏs 」
-│ 么 ${prefix}gold
-│ 么 ${prefix}statusgold
-│ 么 ${prefix}rankgold
-│ 么 ${prefix}cassino
-│ 么 ${prefix}roletadasorte
-│ 么 ${prefix}quiznumero
-│ 么 ${prefix}apostargold
-│ 么 ${prefix}bolaogold
-│ 么 ${prefix}pescargold
-│ 么 ${prefix}duelo "@"
-│ 么 ${prefix}roubargold "@"
-│ 么 ${prefix}vingancagold "@"
-│ 么 ${prefix}enviarcachaca "@"
-│ 么 ${prefix}doargold "@"/valor
-│ 么 ${prefix}minerar_gold
-│ 么 ${prefix}trabalhar
-│ 么 ${prefix}emprestargold "@"/valor
-│ 么 ${prefix}comprar vingancagold
-│ 么 ${prefix}comprar cachaca
-│ 么 ${prefix}comprar escudo
-╰──────────╯
-> ⭐ sɪsᴛᴇᴍᴀ ɢᴏʟᴅ • ᴀʟᴇᴀᴛᴏʀʏ 🎄
-`;
+  return `🪙✨ *MENU GOLD — ECONOMIA DO GRUPO* ✨🪙
+> 👤 @${display}
+> 💰 Carteira: *${wallet}G* · 🏦 Cofre: *${bank}G* _(Total: ${total}G)_${streak > 0 ? `\n> 🔥 Sequência diária: *${streak} dia(s)*` : ""}
+
+━━━ 💰 *CARTEIRA & BANCO* ━━━
+> • \`${prefix}gold\` / \`${prefix}statusgold\` — Seu saldo e limites
+> • \`${prefix}daily\` — Bônus diário progressivo _(até +155G)_
+> • \`${prefix}banco\` — Ver seu cofre _(protegido contra roubo)_
+> • \`${prefix}depositar <valor|tudo>\` — Guardar no cofre
+> • \`${prefix}sacar <valor|tudo>\` — Retirar do cofre
+> • \`${prefix}rankgold\` — Ranking dos mais ricos 🏆
+> • \`${prefix}doargold @user/valor\` — Transferir Golds _(ou \`${prefix}pix\`)_
+
+━━━ ⛏️ *GANHAR GOLDS* ━━━
+> • \`${prefix}minerar_gold\` — Minerar ouro _(3x/dia)_
+> • \`${prefix}pescargold\` — Pescar tesouros _(3x/dia)_
+> • \`${prefix}trabalhar\` — Trabalhar no grupo _(2x/dia)_
+> • \`${prefix}quiznumero <0-2>\` — Quiz rápido _(+20G)_
+> • \`${prefix}jogodavelha @user\` — Vitória dá *+150G* 🪙
+
+━━━ 🎰 *JOGOS & APOSTAS* ━━━
+> • \`${prefix}cassino\` — Caça-níquel _(5x/dia · Jackpot +50G)_
+> • \`${prefix}caraoucoroa <cara|coroa> <valor>\` — Dobra *2x* 🪙
+> • \`${prefix}dado <1-6> <valor>\` — Acertou = *4x* 🎲
+> • \`${prefix}raspadinha\` — Bilhete premiado _(25G · até +300G)_ 🎟️
+> • \`${prefix}apostargold <valor>\` — Aposta rápida _(15x/dia)_
+> • \`${prefix}roletadasorte\` — Roleta contra outro membro 🎡
+> • \`${prefix}bolaogold <valor>\` — Bolão 5 jogadores
+
+━━━ ⚔️ *INTERAÇÃO & LOJA* ━━━
+> • \`${prefix}roubargold @user\` — Tentar roubar carteira
+> • \`${prefix}vingancagold @user\` — Dar o troco
+> • \`${prefix}enviarcachaca @user\` — Embebedar membro
+> • \`${prefix}comprar escudo\` · \`cachaca\` · \`vingancagold\` _(50G)_
+> • \`${prefix}emprestargold @user/valor\` — Empréstimo
+
+━━━ ⚙️ *ADMIN / DONO* ━━━
+> • \`${prefix}modogold\` — Ativar/desativar sistema Gold
+> • \`${prefix}addgold @user/valor\` · \`${prefix}tirargold @user/valor\`
+> • \`${prefix}sorteiogold <valor>\` · \`${prefix}zerarrankgold\`
+
+> 💡 Guia completo: \`${prefix}infogold\``;
 };
 
 const menumidias = (prefix, sender) => {

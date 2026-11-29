@@ -1091,13 +1091,9 @@ function isValidInstagramUrl(rawUrl) {
 function buildUsageHelp(prefix, commandName = "stickeraudio") {
   const cmd = `${prefix}${commandName}`;
   return (
-    `🎵 *Figurinha com Áudio*\n\n` +
-    `• *Vídeo:* envie ou responda um vídeo com \`${cmd}\` _(recorta os 10 primeiros seg.)_\n` +
-    `• *Áudio / Meme por nome:* responda figurinha, foto ou GIF com \`${cmd} nome\` _(busca no TikTok primeiro e usa YouTube de reserva)_\n` +
-    `• *Links (YouTube · TikTok · Instagram):* responda figurinha, foto ou GIF com \`${cmd} link\`\n` +
-    `• *TikTok / Reels direto:* envie \`${cmd} link\` para virar figurinha animada com som\n` +
-    `• *Áudio:* responda um áudio enviando foto ou GIF com \`${cmd}\`\n\n` +
-    `> Tutorial completo: \`${prefix}infofig\` ou \`${prefix}infofigaudio\``
+    `> 🎵 *Figurinha com Áudio*\n` +
+    `> 💡 Responda mídia com \`${cmd} nome/link\` ou envie vídeo com \`${cmd}\`\n` +
+    `> 📖 Tutorial: \`${prefix}infofig\``
   );
 }
 
