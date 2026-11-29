@@ -88,6 +88,28 @@ const {
   settleGroupMatches,
   buildPollPayloadForMatch,
 } = require("./dados/org/funcoes/brasileirao.js");
+const {
+  isAutoAceitarEnabled,
+  toggleAutoAceitar,
+  fetchPendingRequestsSafe,
+  processJoinRequests,
+  triggerAutoAceitarCheck,
+  stopAutoAceitarForGroup,
+  findMatchingPendingRequest,
+  extractRequestDigits,
+} = require("./dados/org/funcoes/autoaceitar.js");
+const {
+  loadGroupMuteData,
+  saveGroupMuteData,
+  findMutedEntry,
+  isMuted,
+  muteUser,
+  unmuteUser,
+  incrementDeletedMessages,
+  getMutedUsers,
+  isDeletableUserMessage,
+  enqueueMutedMessageDelete,
+} = require("./dados/org/funcoes/mute_manager.js");
 
 const {
   fs,
@@ -252,15 +274,14 @@ const {
 } = require("./dados/org/funcoes/aluguel_states.js");
 // ══════════════════════════════════════════════
 
-// ═══════ HORÁRIOS DE ABERTURA/FECHAMENTO ═══════
+// ═══════ HORÁRIOS DE ABERTURA/FECHAMENTO (CONTAGEM REGRESSIVA) ═══════
 const {
-  addHorario,
+  scheduleGroupAction,
   removeHorario,
   listarHorarios,
   zerarHorariosGrupo,
-  initHorariosScheduler,
 } = require("./dados/org/funcoes/horarios_grupo.js");
-// ════════════════════════════════════════════════
+// ═════════════════════════════════════════════════════════════════════
 
 // ═══════ SISTEMA DE AVISOS AUTOMÁTICOS ═══════
 const path = require("path");
@@ -351,18 +372,6 @@ const sendFutureTime = (dados) => {
 function saveJSON(inter, caminho) {
   fs.writeFileSync(caminho, JSON.stringify(inter, null, 2));
 }
-
-const {
-  openclosegp,
-  saveOpenCloseGP,
-  rgGroupOCfunc,
-  getGroupOpenCloseFunc,
-  addOpenCloseGP,
-  rmOpenCloseGP,
-  isIDopenCloseGP,
-  ABRIR_E_FECHAR_GRUPO,
-  getLastOpenCloseGP,
-} = require("./operacao/abrir-fechar-grupo/index.js");
 
 // ═══════ SISTEMA DE REGISTRO / PERFIL / ANIVERSÁRIO ═══════
 const {
@@ -575,178 +584,12 @@ function getParticipantNumber(participant) {
   return number.replace(/\s+/g, "");
 }
 
-// ========== FUNÇÕES AUXILIARES DE MUTE (Sistema Individual por Grupo) ==========
-
-/**
- * Carrega dados de mute do grupo (integrado com o JSON do grupo que é um ARRAY)
- */
-function loadGroupMuteData(groupId) {
-  try {
-    const groupFilePath = `./dados/grupos/${groupId}.json`;
-    if (fs.existsSync(groupFilePath)) {
-      const raw = fs.readFileSync(groupFilePath, "utf8");
-      const data = JSON.parse(raw);
-      // O arquivo do grupo é um ARRAY [{ ...settings }]
-      if (Array.isArray(data) && data[0]) {
-        return data[0].mutedUsers || {};
-      }
-      // Fallback: se for objeto direto
-      if (data && data.mutedUsers) return data.mutedUsers;
-    }
-    return {};
-  } catch (error) {
-    console.error("❌ Erro ao carregar dados de mute:", error.message);
-    return {};
-  }
-}
-
-/**
- * Salva dados de mute DENTRO do JSON do grupo existente (sem sobrescrever settings)
- */
-function saveGroupMuteData(groupId, mutedUsers) {
-  try {
-    const groupFilePath = `./dados/grupos/${groupId}.json`;
-    let data = [{}];
-    if (fs.existsSync(groupFilePath)) {
-      const raw = fs.readFileSync(groupFilePath, "utf8");
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed[0]) {
-        data = parsed;
-      }
-    }
-    data[0].mutedUsers = mutedUsers;
-    fs.writeFileSync(groupFilePath, JSON.stringify(data, null, 2), "utf8");
-  } catch (error) {
-    console.error("❌ Erro ao salvar dados de mute:", error.message);
-  }
-}
-
-/**
- * Verifica se usuário está mutado (compatível com LID)
- */
-function isMuted(groupId, userJid) {
-  try {
-    const mutedUsers = loadGroupMuteData(groupId);
-    if (!mutedUsers || Object.keys(mutedUsers).length === 0) return false;
-    const userNum = extractNumber(userJid);
-    const mutedJid = Object.keys(mutedUsers).find(
-      (jid) => extractNumber(jid) === userNum,
-    );
-    if (!mutedJid) return false;
-    // Auto-expirar mute temporário
-    const entry = mutedUsers[mutedJid];
-    if (entry.expiresAt && new Date(entry.expiresAt) <= new Date()) {
-      delete mutedUsers[mutedJid];
-      saveGroupMuteData(groupId, mutedUsers);
-      return false;
-    }
-    return true;
-  } catch (error) {
-    console.error("❌ Erro ao verificar mute:", error.message);
-    return false;
-  }
-}
-
-/**
- * Adiciona usuário à lista de mutados (com duração opcional)
- */
-function muteUser(
-  groupId,
-  userJid,
-  mutedBy,
-  reason = "Não especificado",
-  durationMs = null,
-  durationText = "Permanente ♾️",
-) {
-  try {
-    const mutedUsers = loadGroupMuteData(groupId);
-    const normalizedJid = normalizeJid(userJid);
-    const entry = {
-      mutedAt: new Date().toISOString(),
-      mutedBy: normalizeJid(mutedBy),
-      deletedMessages: 0,
-      reason: reason,
-      durationText: durationText,
-    };
-    if (durationMs && durationMs > 0) {
-      entry.expiresAt = new Date(Date.now() + durationMs).toISOString();
-    }
-    mutedUsers[normalizedJid] = entry;
-    saveGroupMuteData(groupId, mutedUsers);
-    return true;
-  } catch (error) {
-    console.error("❌ Erro ao mutar usuário:", error.message);
-    return false;
-  }
-}
-
-/**
- * Remove usuário da lista de mutados
- */
-function unmuteUser(groupId, userJid) {
-  try {
-    const mutedUsers = loadGroupMuteData(groupId);
-    if (!mutedUsers || Object.keys(mutedUsers).length === 0) return null;
-    const userNum = extractNumber(userJid);
-    const mutedJid = Object.keys(mutedUsers).find(
-      (jid) => extractNumber(jid) === userNum,
-    );
-    if (mutedJid) {
-      const muteData = mutedUsers[mutedJid];
-      delete mutedUsers[mutedJid];
-      saveGroupMuteData(groupId, mutedUsers);
-      return muteData;
-    }
-    return null;
-  } catch (error) {
-    console.error("❌ Erro ao desmutar usuário:", error.message);
-    return null;
-  }
-}
-
-/**
- * Incrementa contador de mensagens deletadas
- */
-function incrementDeletedMessages(groupId, userJid) {
-  try {
-    const mutedUsers = loadGroupMuteData(groupId);
-    if (!mutedUsers) return;
-    const userNum = extractNumber(userJid);
-    const mutedJid = Object.keys(mutedUsers).find(
-      (jid) => extractNumber(jid) === userNum,
-    );
-    if (mutedJid && mutedUsers[mutedJid]) {
-      mutedUsers[mutedJid].deletedMessages =
-        (mutedUsers[mutedJid].deletedMessages || 0) + 1;
-      saveGroupMuteData(groupId, mutedUsers);
-    }
-  } catch (error) {
-    console.error("❌ Erro ao incrementar contador:", error.message);
-  }
-}
-
-/**
- * Retorna lista de usuários mutados
- */
-function getMutedUsers(groupId) {
-  try {
-    const mutedUsers = loadGroupMuteData(groupId);
-    if (!mutedUsers || Object.keys(mutedUsers).length === 0) return [];
-    return Object.entries(mutedUsers).map(([jid, info]) => ({
-      jid: jid,
-      number: extractNumber(jid),
-      ...info,
-    }));
-  } catch (error) {
-    console.error("❌ Erro ao obter lista de mutados:", error.message);
-    return [];
-  }
-}
-
+// ========== FUNÇÕES AUXILIARES DE MUTE ==========
+// Migradas para ./dados/org/funcoes/mute_manager.js (cache em RAM, escrita atômica,
+// correspondência LID↔PN e fila assíncrona resiliente de exclusão).
 // ========== FIM DAS FUNÇÕES DE MUTE ==========
 
 // ========== SISTEMA DE ADVERTÊNCIAS ==========
-const _muteDeleteThrottle = new Map(); // throttle de deletes p/ evitar rate-overlimit
 const _antiSpamDeleteThrottle = new Map(); // throttle de deletes do anti-spam p/ evitar ban do bot
 const _antiSpamTracker = new Map(); // rastreia msgs por user p/ anti-spam
 const _antiSpamWarnings = new Map(); // advertências do anti-spam (in-memory, reset ao reiniciar)
@@ -1106,56 +949,43 @@ function getNovidadesBroadcastText(customHeader = "", pfx = "!") {
   const c = (cmd) => "\u0060" + pfx + cmd + "\u0060";
   const sep = "━━━━━━━━━━━━━━━━";
   const neve = "🎄 ⋆ ˚｡⋆ ❄ ⋆｡˚ ⋆ 🎄";
-  const item = (n, emoji, titulo, desc, cmds) => [
-    "*" + n + "* ┃ " + emoji + " *" + titulo + "*",
+  const item = (emoji, titulo, desc, cmds) => [
+    emoji + " *" + titulo + "*",
     "> " + desc,
-    "> " + cmds,
+    cmds ? "> " + cmds : null,
     "",
   ];
   return [
     neve,
-    "   *ALEATORY BOT*  ·  *v9.0*",
-    "   _Edição Especial de Natal_",
+    "   *ALEATORY BOT*  ·  *v9.1*",
+    "   _Atualização do Sistema_",
     neve,
     "",
     customHeader ? "📢 *" + customHeader + "*" : null,
     customHeader ? "" : null,
-    "Ho ho ho! 🎅",
-    "O Papai Noel passou por aqui",
-    "e deixou *presentes novos* no",
-    "seu bot. Confira 👇",
-    "",
     sep,
-    "🎁  *PRESENTES DA v9.0*",
+    "✨  *NOVIDADES & MELHORIAS*",
     sep,
     "",
-    ...item("01", "🎵", "Figurinhas com Áudio + AutoFigu (iOS & Android)", "Busca áudios de memes/músicas por nome direto no *TikTok* (com fallback automático pro *YouTube*), aceita links do YouTube, TikTok e Instagram Reels, GIFs, vídeos de qualquer duração (recorte automático de 10s) e AutoFigu!", c("figaudio") + "  ·  " + c("sa") + "  ·  " + c("fa") + "  ·  " + c("infofig") + "  ·  " + c("autofigu")),
-    ...item("02", "👁️", "Revelar 2.0", "Revela foto, vídeo, áudio e texto de visualização única.", c("revelar")),
-    ...item("03", "⭐", "Menu Gold & Perfil Atualizado", "Economia, jogos, ranking, saldo de Gold, contagem de figurinhas com áudio e advertências integradas.", c("menugold") + "  ·  " + c("perfil")),
-    ...item("04", "🚫", "Anti-Palavrão com ADV (3/3 = Ban)", "Filtro inteligente sem falsos positivos: apaga a mensagem, soma ADV no perfil e bane automaticamente ao atingir 3/3.", c("antipalavrao") + "  ·  " + c("antipalavra") + "  ·  " + c("addpalavra") + "  ·  " + c("listapalavrao")),
-    ...item("05", "🗳️", "Votação de Ban", "O próprio grupo decide quem sai.", c("votarban") + " @membro"),
-    ...item("06", "📡", "Sistema de Divulgação com Flood", "Divulgue texto, foto ou vídeo em todos os grupos (1 a 100x, sem texto extra).", c("divulgar") + "  ·  " + c("divulgarflood") + "  ·  " + c("statusdivulgar") + "  ·  " + c("cancelardivulgar")),
-    ...item("07", "🔒", "BlockCMD & Solicitações", "Bloqueie comandos e aprove ou recuse entradas.", c("blockcmd") + "  ·  " + c("aceitar")),
-    ...item("08", "🏘️", "Aluguel 2.0 & IA", "Gestão completa de aluguéis e inteligência do bot.", c("alugarbot") + "  ·  " + c("ia")),
+    ...item("🤖", "Autoaceitar Silencioso", "Aprova entradas por ordem de chegada (5 a 60s), sem boas-vindas.", c("autoaceitar") + "  ·  " + c("infoaceitar")),
+    ...item("👥", "Aceitar & Recusar Corrigidos", "Fila segura para aprovar ou recusar muitos pedidos sem falhar.", c("aceitar") + "  ·  " + c("recusar")),
+    ...item("⏰", "Abrir & Fechar Simplificados", "Basta informar o tempo (ex: 15s, 15m ou 2h).", c("abrirgp") + "  ·  " + c("fechargp")),
+    ...item("🔇", "Silenciamento Reforçado", "Apaga qualquer mídia em sequência e bloqueia comandos do mutado.", c("mute") + "  ·  " + c("desmute")),
+    ...item("🛡️", "Anti-Spam Aprimorado", "Intervalo de 12s por membro (30s em menus/play) e menos poluição.", c("antispam") + "  ·  " + c("infospam")),
     sep,
-    "⚡  *CORREÇÕES & MELHORIAS*",
+    "⚡  *ESTABILIDADE & PROTEÇÃO*",
     sep,
     "",
-    "✓ Figurinhas com áudio 100% compatíveis com *iPhone (iOS)*, Android e Windows",
-    "✓ Busca de áudio por nome priorizando *TikTok* (memes) + fallback automático no *YouTube*",
-    "✓ Suporte a links do *TikTok*, *Instagram Reels* e *GIFs* nas figurinhas sonoras",
-    "✓ Contagem de figurinhas com áudio corrigida no " + c("perfil") + " e " + c("checkativo"),
-    "✓ Marcação @ real corrigida (sem LID cru) em " + c("advertidos") + ", " + c("adv") + " e " + c("deladv"),
-    "✓ Permissões restritas: " + c("menuadm") + " só para ADMs e " + c("menudono") + " só para o dono",
-    "✓ Respostas mais limpas, conexão estável 24h e anti-crash reforçado",
+    "🔄 Reconexão automática mais rápida e estável",
+    "⚡ Melhor desempenho e proteção anti-travamento em grupos cheios",
+    "🔒 Mais segurança contra limitações do WhatsApp",
+    "🧹 " + c("limparcache") + " seguro sem desconectar a sessão",
+    "🐛 Correções gerais no Menu Gold, IA e estabilidade",
     "",
     neve,
     "",
-    "📋 Digite " + c("menu") + " para ver tudo",
-    "🎅 *Boas festas e bom uso!*",
-    "",
-    "_Josival & M.Scheyot_",
-    "_bronxyshost.com_",
+    "📋 Digite " + c("menu") + " para ver os comandos",
+    "_Josival & M.Scheyot · bronxyshost.com_",
   ].filter((l) => l !== null).join("\n");
 }
 let _isBroadcastingNovidades = false;
@@ -1551,6 +1381,9 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
                 : null;
 
               if (acao === "created") {
+                if (isAutoAceitarEnabled(info.key.remoteJid)) {
+                  triggerAutoAceitarCheck(info.key.remoteJid, conn).catch(() => { });
+                }
                 const mentions = solicitanteJid ? [solicitanteJid] : [];
                 await conn.sendMessage(info.key.remoteJid, {
                   text: solicitanteJid
@@ -2103,7 +1936,6 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
       };
 
       if (isGroup) {
-        if (!isJsonIncludes(openclosegp, from)) rgGroupOCfunc(from);
         if (!isJsonIncludes(paidHours, from)) addGroupInPaid(from);
         if (!isJsonIncludes(groupLinkPaid, from))
           addGroupLinkInPaid(conn, from);
@@ -2219,6 +2051,7 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
           jogos: false,
           bangp: false,
           iaAleatory: false,
+          autoaceitar: false,
         },
       ];
 
@@ -2236,6 +2069,12 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
       }
 
       function setGp(index) {
+        if (isGroup && Array.isArray(index) && index[0] && typeof index[0] === "object") {
+          const _liveMute = loadGroupMuteData(from);
+          if (_liveMute && Object.keys(_liveMute).length > 0) {
+            index[0].mutedUsers = _liveMute;
+          }
+        }
         fs.writeFileSync(dirGroup, JSON.stringify(index, null, 2) + "\n");
       }
 
@@ -3032,6 +2871,37 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
       const enviarfigu = async (figu, tag) => {
         conn.sendMessage(from, { sticker: { url: figu } }, { quoted: tag });
       };
+
+      // ═══════════════════════════════════════════════════════
+      // ═══════ BARREIRA PRIORITÁRIA DE SILENCIAMENTO (MUTE) ═══════
+      // Roda ANTES de anti-spam, autofigu, autobaixar, IA, fluxos e QUALQUER comando:
+      // - Membro silenciado não executa nenhum comando e não recebe respostas.
+      // - Qualquer conteúdo (texto, figurinha, foto, vídeo, áudio, doc, GIF, legenda, etc.)
+      //   é encaminhado para a fila assíncrona resiliente de exclusão.
+      if (isGroup && !info.key.fromMe && !SoDono && !isGroupAdmins) {
+        try {
+          const _mutedEntry = findMutedEntry(
+            from,
+            [sender, senderAlt, info.key?.participant, info.key?.participantAlt],
+            groupMembers,
+          );
+          if (_mutedEntry) {
+            if (isBotGroupAdmins && isDeletableUserMessage(info)) {
+              enqueueMutedMessageDelete({
+                groupId: from,
+                msgKey: info.key,
+                sender,
+                senderAlt,
+                mutedKey: _mutedEntry.jid,
+                getConn: () => global.conn || conn,
+              });
+            }
+            return;
+          }
+        } catch (muteGateErr) {
+          console.error("[MUTE] Erro na verificação prioritária:", muteGateErr?.message || muteGateErr);
+        }
+      }
 
       // ═══════════════════════════════════════════════════════
       // ═══════ SISTEMA ANTI-SPAM RÍGIDO (RODA ANTES DE AUTOFIGU / AUTOBAIXAR / COMANDOS) ═══════
@@ -5359,142 +5229,7 @@ https://wa.me/${numerodono_ofc}`);
       }
       // (Anti-Spam rígido movido para antes de autofigu/autobaixar/comandos para proteção anti-ban)
 
-      // ═══════ SISTEMA DE MUTE — AUTO-DELETE + FLOOD DETECTION ═══════
-      if (isGroup && !SoDono && !isGroupAdmins) {
-        try {
-          if (isMuted(from, sender)) {
-            // Throttle: evitar rate-overlimit (máx 2 deletes por segundo por user)
-            const _throttleKey = `${from}_${sender}`;
-            const _lastDel = _muteDeleteThrottle.get(_throttleKey) || 0;
-            const _now = Date.now();
-            if (_now - _lastDel < 500) {
-              return; // muito rapido, ignora silenciosamente
-            }
-            _muteDeleteThrottle.set(_throttleKey, _now);
-
-            // ═══ PRIORIDADE: DELETAR MENSAGEM PRIMEIRO ═══
-            // Qualquer tipo: texto, imagem, vídeo, áudio, sticker, documento, etc.
-            // Construir key completa para garantir compatibilidade com Baileys 7.0+ e LID
-            const _muteDeleteKey = {
-              remoteJid: from,
-              fromMe: false,
-              id: info.key.id,
-              participant: info.key.participant,
-            };
-
-            let _muteDeleted = false;
-            try {
-              await conn.sendMessage(from, { delete: _muteDeleteKey });
-              _muteDeleted = true;
-            } catch (delErr1) {
-              // Primeira tentativa falhou — tentar com info.key direto
-              try {
-                await conn.sendMessage(from, { delete: info.key });
-                _muteDeleted = true;
-              } catch (delErr2) {
-                // Tentar com participantAlt (LID ↔ PN)
-                if (info.key.participantAlt || senderAlt) {
-                  try {
-                    const _altKey = {
-                      remoteJid: from,
-                      fromMe: false,
-                      id: info.key.id,
-                      participant: info.key.participantAlt || senderAlt,
-                    };
-                    await conn.sendMessage(from, { delete: _altKey });
-                    _muteDeleted = true;
-                  } catch { }
-                }
-                // Último recurso — retry após 2s
-                if (!_muteDeleted) {
-                  setTimeout(async () => {
-                    try {
-                      await conn.sendMessage(from, { delete: _muteDeleteKey });
-                    } catch {
-                      try {
-                        await conn.sendMessage(from, { delete: info.key });
-                      } catch { }
-                    }
-                  }, 2000);
-                }
-              }
-            }
-
-            // React com emoji engraçado (DEPOIS do delete para não consumir rate-limit)
-            const _muteEmojis = [
-              "🤫", "🤐", "🔇", "🚧", "🤡", "💀", "😶", "🙊", "👋", "🫣",
-            ];
-            const _muteReact =
-              _muteEmojis[Math.floor(Math.random() * _muteEmojis.length)];
-            try {
-              await conn.sendMessage(from, {
-                react: { text: _muteReact, key: info.key },
-              });
-            } catch { }
-
-            // Incrementar contador
-            incrementDeletedMessages(from, sender);
-
-            // ══ FLOOD DETECTION: 10+ msgs em 15s → advertência (usa sistema principal) ══
-            const _mfKey = `muteflood_${from}_${sender}`;
-            const _mfNow = Date.now();
-            const _mfWindow = 15000; // 15 segundos
-            const _mfLimit = 10;
-
-            if (!_antiSpamTracker.has(_mfKey)) _antiSpamTracker.set(_mfKey, []);
-            const _mfMsgs = _antiSpamTracker.get(_mfKey);
-            _mfMsgs.push(_mfNow);
-            const _mfRecent = _mfMsgs.filter((t) => _mfNow - t < _mfWindow);
-            _antiSpamTracker.set(_mfKey, _mfRecent);
-
-            if (_mfRecent.length >= _mfLimit) {
-              _antiSpamTracker.set(_mfKey, []); // resetar
-
-              // Resolver LID para menção correta
-              let _floodJid = sender;
-              if (groupMembers && groupMembers.length > 0) {
-                const _fNum = extractNumber(sender);
-                const _fFound = groupMembers.find(
-                  (gm) =>
-                    extractNumber(typeof gm.id === "string" ? gm.id : "") ===
-                    _fNum,
-                );
-                if (_fFound && _fFound.id)
-                  _floodJid = _fFound.id.includes(":")
-                    ? _fFound.id.split(":")[0] + "@s.whatsapp.net"
-                    : _fFound.id;
-              }
-              const _floodNum = extractNumber(_floodJid);
-
-              // Aplicar advertência (sistema principal — aparece no !perfil e !advertidos)
-              const _advCount = addWarning(from, sender, "Flood no mute");
-
-              if (_advCount >= 3) {
-                // BAN AUTOMÁTICO
-                try {
-                  await conn.sendMessage(from, {
-                    text: `🚫 @${_floodNum} *BANIDO*\n⚠️ 3/3 advertências por flood no mute`,
-                    mentions: [_floodJid],
-                  });
-                  await conn.groupParticipantsUpdate(from, [sender], "remove");
-                  unmuteUser(from, sender);
-                  clearUserWarnings(from, sender);
-                } catch { }
-              } else {
-                try {
-                  await conn.sendMessage(from, {
-                    text: `⚠️ @${_floodNum} *ADVERTÊNCIA ${_advCount}/3*\nFlood no mute\n🚫 Com 3 = *BAN*`,
-                    mentions: [_floodJid],
-                  });
-                } catch { }
-              }
-            }
-
-            return; // Bloquear TUDO
-          }
-        } catch { }
-      }
-      // ═══════════════════════════════════════════════════════════
+      // (Sistema de Mute movido para barreira prioritária antes de anti-spam/autofigu/IA/comandos)
 
       // ═══════ SISTEMA ANTI-PALAVRÃO / ANTI-PALAVRA (ADV 3/3 = BAN) ═══════
       if (
@@ -7574,117 +7309,55 @@ Aqui é jogo rápido:
           }
           break;
 
-        // ═══ SISTEMA DE HORÁRIOS AUTOMÁTICOS ═══
+        // ═══ SISTEMA DE ABERTURA E FECHAMENTO (CONTAGEM REGRESSIVA) ═══
         case "fechargp": {
           if (!isGroup) return reply(Res_SoGrupo);
           if (Os_Returns(true, true, true).true)
             return reply(Os_Returns(true, true, true).txt);
-          if (!q.trim())
+
+          if (!q.trim()) {
             return reply(
-              `│\n│  🔒 *FECHAR GRUPO AUTOMÁTICO*\n├──────────────\n│\n│  📌 *Formatos:*\n│\n│  *Diário (recorrente):*\n│  ${prefix}fechargp diario 23:00\n│\n│  *Data específica:*\n│  ${prefix}fechargp data 25/03/2026 22:30\n│\n├──────────────\n│  ⏰ _Fuso: Brasília (UTC-3)_`,
-            );
-
-          const _fcArgs = q.trim().split(" ");
-          const _fcModo = _fcArgs[0]
-            .toLowerCase()
-            .normalize("NFD")
-            .replace(/[\u0300-\u036f]/g, "");
-
-          if (_fcModo === "diario") {
-            const _fcHora = _fcArgs[1];
-            if (!_fcHora || !/^\d{2}:\d{2}$/.test(_fcHora))
-              return reply("❌ Formato inválido. Use: HH:MM (ex: 23:00)");
-            const [_h, _m] = _fcHora.split(":").map(Number);
-            if (_h < 0 || _h > 23 || _m < 0 || _m > 59)
-              return reply("❌ Horário inválido.");
-            const _fcId1 = addHorario(
-              from,
-              "fechar",
-              "diario",
-              _fcHora,
-              sender,
-            );
-            reply(
-              `╔══════════════════════════╗\n║  ✅ *FECHAMENTO PROGRAMADO*   ║\n╚══════════════════════════╝\n\n🔒 Modo: *Diário* (repete todo dia)\n🕐 Horário: *${_fcHora}*\n⏰ Fuso: Brasília (UTC-3)\n🆔 ID: *${_fcId1}*\n\n💡 *${prefix}listahorarios* ─ Ver todos\n🗑️ *${prefix}delhorario ${_fcId1}* ─ Remover`,
-            );
-          } else if (_fcModo === "data") {
-            const _fcData = _fcArgs[1];
-            const _fcHoraD = _fcArgs[2];
-            if (!_fcData || !_fcHoraD)
-              return reply("❌ Use: data DD/MM/YYYY HH:MM");
-            if (!/^\d{2}\/\d{2}\/\d{4}$/.test(_fcData))
-              return reply("❌ Data inválida. Use: DD/MM/YYYY");
-            if (!/^\d{2}:\d{2}$/.test(_fcHoraD))
-              return reply("❌ Horário inválido. Use: HH:MM");
-            const _fcId2 = addHorario(
-              from,
-              "fechar",
-              "data",
-              `${_fcData} ${_fcHoraD}`,
-              sender,
-            );
-            reply(
-              `╔══════════════════════════╗\n║  ✅ *FECHAMENTO PROGRAMADO*   ║\n╚══════════════════════════╝\n\n🔒 Modo: *Data específica* (única vez)\n📅 Data: *${_fcData}*\n🕐 Horário: *${_fcHoraD}*\n🆔 ID: *${_fcId2}*\n\n💡 *${prefix}listahorarios* ─ Ver todos\n🗑️ *${prefix}delhorario ${_fcId2}* ─ Remover`,
-            );
-          } else {
-            reply(
-              `❌ Modo inválido. Use *diario* ou *data*.\n\nEx: ${prefix}fechargp diario 23:00\nEx: ${prefix}fechargp data 25/03/2026 22:30`,
+              `🔒 *Fechar grupo*\n> Use: \`${prefix}fechargp 15s\` · \`${prefix}fechargp 15m\` · \`${prefix}fechargp 2h\``,
             );
           }
-          break;
+
+          const _fcRes = scheduleGroupAction(from, "fechar", q, sender);
+          if (!_fcRes.ok) {
+            return reply(
+              `❌ Tempo inválido.\n> Informe apenas tempo e unidade: \`${prefix}fechargp 15s\`, \`${prefix}fechargp 15m\` ou \`${prefix}fechargp 2h\``,
+            );
+          }
+
+          return reply(
+            _fcRes.replaced
+              ? `🔒 *Fechamento atualizado para ${_fcRes.schedule.durationLabel}.*\n> Agendamento anterior substituído.`
+              : `🔒 *Fechamento agendado para ${_fcRes.schedule.durationLabel}.*`,
+          );
         }
 
         case "abrirgp": {
           if (!isGroup) return reply(Res_SoGrupo);
           if (Os_Returns(true, true, true).true)
             return reply(Os_Returns(true, true, true).txt);
-          if (!q.trim())
+
+          if (!q.trim()) {
             return reply(
-              `│\n│  🔓 *ABRIR GRUPO AUTOMÁTICO*\n├──────────────\n│\n│  📌 *Formatos:*\n│\n│  *Diário (recorrente):*\n│  ${prefix}abrirgp diario 10:00\n│\n│  *Data específica:*\n│  ${prefix}abrirgp data 25/03/2026 08:00\n│\n├──────────────\n│  ⏰ _Fuso: Brasília (UTC-3)_`,
-            );
-
-          const _abArgs = q.trim().split(" ");
-          const _abModo = _abArgs[0]
-            .toLowerCase()
-            .normalize("NFD")
-            .replace(/[\u0300-\u036f]/g, "");
-
-          if (_abModo === "diario") {
-            const _abHora = _abArgs[1];
-            if (!_abHora || !/^\d{2}:\d{2}$/.test(_abHora))
-              return reply("❌ Formato inválido. Use: HH:MM (ex: 10:00)");
-            const [_h2, _m2] = _abHora.split(":").map(Number);
-            if (_h2 < 0 || _h2 > 23 || _m2 < 0 || _m2 > 59)
-              return reply("❌ Horário inválido.");
-            const _abId1 = addHorario(from, "abrir", "diario", _abHora, sender);
-            reply(
-              `╔══════════════════════════╗\n║  ✅ *ABERTURA PROGRAMADA*     ║\n╚══════════════════════════╝\n\n🔓 Modo: *Diário* (repete todo dia)\n🕐 Horário: *${_abHora}*\n⏰ Fuso: Brasília (UTC-3)\n🆔 ID: *${_abId1}*\n\n💡 *${prefix}listahorarios* ─ Ver todos\n🗑️ *${prefix}delhorario ${_abId1}* ─ Remover`,
-            );
-          } else if (_abModo === "data") {
-            const _abData = _abArgs[1];
-            const _abHoraD = _abArgs[2];
-            if (!_abData || !_abHoraD)
-              return reply("❌ Use: data DD/MM/YYYY HH:MM");
-            if (!/^\d{2}\/\d{2}\/\d{4}$/.test(_abData))
-              return reply("❌ Data inválida. Use: DD/MM/YYYY");
-            if (!/^\d{2}:\d{2}$/.test(_abHoraD))
-              return reply("❌ Horário inválido. Use: HH:MM");
-            const _abId2 = addHorario(
-              from,
-              "abrir",
-              "data",
-              `${_abData} ${_abHoraD}`,
-              sender,
-            );
-            reply(
-              `╔══════════════════════════╗\n║  ✅ *ABERTURA PROGRAMADA*     ║\n╚══════════════════════════╝\n\n🔓 Modo: *Data específica* (única vez)\n📅 Data: *${_abData}*\n🕐 Horário: *${_abHoraD}*\n🆔 ID: *${_abId2}*\n\n💡 *${prefix}listahorarios* ─ Ver todos\n🗑️ *${prefix}delhorario ${_abId2}* ─ Remover`,
-            );
-          } else {
-            reply(
-              `❌ Modo inválido. Use *diario* ou *data*.\n\nEx: ${prefix}abrirgp diario 10:00\nEx: ${prefix}abrirgp data 25/03/2026 08:00`,
+              `🔓 *Abrir grupo*\n> Use: \`${prefix}abrirgp 15s\` · \`${prefix}abrirgp 15m\` · \`${prefix}abrirgp 2h\``,
             );
           }
-          break;
+
+          const _abRes = scheduleGroupAction(from, "abrir", q, sender);
+          if (!_abRes.ok) {
+            return reply(
+              `❌ Tempo inválido.\n> Informe apenas tempo e unidade: \`${prefix}abrirgp 15s\`, \`${prefix}abrirgp 15m\` ou \`${prefix}abrirgp 2h\``,
+            );
+          }
+
+          return reply(
+            _abRes.replaced
+              ? `🔓 *Abertura atualizada para ${_abRes.schedule.durationLabel}.*\n> Agendamento anterior substituído.`
+              : `🔓 *Abertura agendada para ${_abRes.schedule.durationLabel}.*`,
+          );
         }
 
         case "listahorarios":
@@ -7694,57 +7367,23 @@ Aqui é jogo rápido:
           if (!isGroup) return reply(Res_SoGrupo);
           if (Os_Returns(true, true, true).true)
             return reply(Os_Returns(true, true, true).txt);
+
           const _vhList = listarHorarios(from);
           if (!_vhList || _vhList.length === 0) {
             return reply(
-              `    ╭━━━━━━━━━━━━━━━╮\n    ┃  📅  *HORÁRIOS PROGRAMADOS*\n    ╰━━━━━━━━━━━━━━━╯\n\n   _Nenhum horário configurado._\n\n   ▸ *${prefix}fechargp* — Fechamento\n   ▸ *${prefix}abrirgp* — Abertura\n   ▸ *${prefix}infofechargp* — Tutorial`,
+              `⏳ *Nenhum agendamento ativo.*\n> Use \`${prefix}abrirgp 15m\` ou \`${prefix}fechargp 2h\`.`,
             );
           }
 
-          const _aberturas = _vhList.filter((h) => h.tipo === "abrir");
-          const _fechamentos = _vhList.filter((h) => h.tipo === "fechar");
+          const _linhas = _vhList.map((h) =>
+            h.tipo === "abrir"
+              ? `🔓 *Abrir:* em *${h.remainingLabel}*`
+              : `🔒 *Fechar:* em *${h.remainingLabel}*`,
+          );
 
-          let _vhTxt = `    ╭━━━━━━━━━━━━━━━╮\n    ┃  📅  *HORÁRIOS PROGRAMADOS*\n    ╰━━━━━━━━━━━━━━━╯\n`;
-
-          if (_aberturas.length > 0) {
-            _vhTxt += `\n   🔓 *ABERTURAS*\n`;
-            let _abN = 1;
-            for (const a of _aberturas) {
-              _vhTxt += `\n   ╭──────────────\n`;
-              if (a.modo === "diario") {
-                _vhTxt += `   │ *${_abN}.* ⏰ Hora: *${a.valor}*\n   │ 🔄 Modo: Diário\n`;
-              } else {
-                const _parts = a.valor.split(" ");
-                const _dt = _parts[0] || a.valor;
-                const _hr = _parts[1] || "";
-                _vhTxt += `   │ *${_abN}.* ⏰ Hora: *${_hr}*\n   │ 📅 Data: *${_dt}* _(única)_\n`;
-              }
-              _vhTxt += `   │ 🆔 ID: *${a.id}*\n   ╰──────────────\n`;
-              _abN++;
-            }
-          }
-
-          if (_fechamentos.length > 0) {
-            _vhTxt += `\n   🔒 *FECHAMENTOS*\n`;
-            let _fcN = 1;
-            for (const f of _fechamentos) {
-              _vhTxt += `\n   ╭──────────────\n`;
-              if (f.modo === "diario") {
-                _vhTxt += `   │ *${_fcN}.* ⏰ Hora: *${f.valor}*\n   │ 🔄 Modo: Diário\n`;
-              } else {
-                const _parts = f.valor.split(" ");
-                const _dt = _parts[0] || f.valor;
-                const _hr = _parts[1] || "";
-                _vhTxt += `   │ *${_fcN}.* ⏰ Hora: *${_hr}*\n   │ 📅 Data: *${_dt}* _(única)_\n`;
-              }
-              _vhTxt += `   │ 🆔 ID: *${f.id}*\n   ╰──────────────\n`;
-              _fcN++;
-            }
-          }
-
-          _vhTxt += `\n   ╭──── ℹ️ ─────╮\n   │ 🌐 Fuso: *Brasília (UTC-3)*\n   │ 🔄 _Diário = repete todo dia_\n   │ 📅 _Única = executa e apaga_\n   ╰──────────────╯\n\n   ▸ *${prefix}removerhorario <ID>*\n   ▸ *${prefix}zerarhorarios* — Limpar\n   ▸ *${prefix}infofechargp* — Tutorial`;
-          reply(_vhTxt);
-          break;
+          return reply(
+            `⏳ *Agendamentos ativos*\n\n${_linhas.join("\n")}\n\n> Cancelar: \`${prefix}delhorario abrir\` · \`${prefix}delhorario fechar\` · \`${prefix}zerarhorarios\``,
+          );
         }
 
         case "zerarhorarios":
@@ -7752,11 +7391,13 @@ Aqui é jogo rápido:
           if (!isGroup) return reply(Res_SoGrupo);
           if (Os_Returns(true, true, true).true)
             return reply(Os_Returns(true, true, true).txt);
-          zerarHorariosGrupo(from);
-          reply(
-            `╔══════════════════════════╗\n║  ♻️ *HORÁRIOS ZERADOS*         ║\n╚══════════════════════════╝\n\nTodas as programações deste grupo\nforam removidas com sucesso.\n\n💡 *${prefix}fechargp* ─ Novo fechamento\n💡 *${prefix}abrirgp* ─ Nova abertura`,
+
+          const _qtdCancel = zerarHorariosGrupo(from);
+          return reply(
+            _qtdCancel > 0
+              ? `✅ *Agendamentos cancelados* (${_qtdCancel}).`
+              : `ℹ️ Não há agendamentos ativos neste grupo.`,
           );
-          break;
         }
 
         case "delhorario":
@@ -7765,151 +7406,37 @@ Aqui é jogo rápido:
           if (!isGroup) return reply(Res_SoGrupo);
           if (Os_Returns(true, true, true).true)
             return reply(Os_Returns(true, true, true).txt);
-          const _delId = q.trim();
-          if (!_delId)
+
+          const _delAlvo = q.trim();
+          const _ativosDel = listarHorarios(from);
+          if (_ativosDel.length === 0) {
+            return reply(`ℹ️ Não há agendamentos ativos para cancelar.`);
+          }
+
+          if (!_delAlvo && _ativosDel.length > 1) {
             return reply(
-              `❌ Informe o ID do horário.\n\n💡 Use *${prefix}listahorarios* para ver os IDs.\n\nExemplo: *${prefix}delhorario m4x7kp2*`,
-            );
-          const _delOk = removeHorario(from, _delId);
-          if (_delOk) {
-            reply(
-              `✅ Horário *${_delId}* removido com sucesso!\n\n💡 *${prefix}listahorarios* ─ Ver restantes`,
-            );
-          } else {
-            reply(
-              `❌ Horário com ID *${_delId}* não encontrado.\n\n💡 Use *${prefix}listahorarios* para ver os IDs corretos.`,
+              `❓ Informe qual cancelar: \`${prefix}delhorario abrir\`, \`${prefix}delhorario fechar\` ou \`${prefix}zerarhorarios\`.`,
             );
           }
-          break;
+
+          const _delOk = removeHorario(from, _delAlvo);
+          return reply(
+            _delOk
+              ? `✅ *Agendamento cancelado com sucesso.*`
+              : `❌ Agendamento não encontrado. Use \`${prefix}delhorario abrir\` ou \`${prefix}delhorario fechar\`.`,
+          );
         }
 
         case "infofechargp": {
-          const _ifcTxt = `╔══════════════════════════╗
-║  📖 *GUIA: FECHAMENTO AUTO*   ║
-╚══════════════════════════╝
-
-🔒 O comando *${prefix}fechargp* programa
-o fechamento automático do grupo.
-
-╭── 📝 *COMO USAR* ──────────
-│
-│  *1️⃣ Diário (repete todo dia):*
-│  ${prefix}fechargp diario HH:MM
-│
-│  💡 _${prefix}fechargp diario 23:00_
-│  ↳ Fecha todo dia às 23h
-│
-│  💡 _${prefix}fechargp diario 01:30_
-│  ↳ Fecha todo dia à 1:30
-│
-│  *2️⃣ Data específica (uma vez):*
-│  ${prefix}fechargp data DD/MM/AAAA HH:MM
-│
-│  💡 _${prefix}fechargp data 25/03/2026 22:30_
-│  ↳ Fecha só nesta data/hora
-│  ↳ Auto-removido após executar
-│
-╭── ⚙️ *FUNCIONAMENTO* ──────────
-│
-│  ⏱️ Verifica a cada *60 segundos*
-│  🌎 Fuso: *Brasília (UTC-3)*
-│  📊 Pode ter *vários* horários
-│  🆔 Cada horário tem um *ID único*
-│  📅 Horários de data são removidos
-│     automaticamente após execução
-│
-╭── 🛠️ *TODOS OS COMANDOS* ──────────
-│
-│  🔒 *${prefix}fechargp* ─ Programar fechamento
-│  🔓 *${prefix}abrirgp* ─ Programar abertura
-│  📋 *${prefix}listahorarios* ─ Ver programações
-│  🗑️ *${prefix}delhorario <ID>* ─ Remover 1
-│  ♻️ *${prefix}zerarhorarios* ─ Limpar todos
-│
-╭── 💡 *DICA* ──────────
-│
-│  Ao criar um horário, o bot mostra
-│  o 🆔 ID. Guarde-o caso queira
-│  remover depois com ${prefix}delhorario`;
-          try {
-            await conn.sendMessage(
-              from,
-              {
-                image: {
-                  url: "https://images.unsplash.com/photo-1558618666-fcd25c85f82e?w=800&q=90",
-                },
-                caption: _ifcTxt,
-              },
-              { quoted: info },
-            );
-          } catch {
-            reply(_ifcTxt);
-          }
-          break;
+          return reply(
+            `🔒 *Fechar grupo automático*\n\n> Informe apenas o tempo e a unidade:\n• \`${prefix}fechargp 30s\` (30 segundos)\n• \`${prefix}fechargp 15m\` (15 minutos)\n• \`${prefix}fechargp 2h\` (2 horas)\n\n> Ver ativos: \`${prefix}listahorarios\` · Cancelar: \`${prefix}delhorario fechar\``,
+          );
         }
 
         case "infoabrirgp": {
-          const _iabTxt = `╔══════════════════════════╗
-║  📖 *GUIA: ABERTURA AUTO*     ║
-╚══════════════════════════╝
-
-🔓 O comando *${prefix}abrirgp* programa
-a abertura automática do grupo.
-
-╭── 📝 *COMO USAR* ──────────
-│
-│  *1️⃣ Diário (repete todo dia):*
-│  ${prefix}abrirgp diario HH:MM
-│
-│  💡 _${prefix}abrirgp diario 10:00_
-│  ↳ Abre todo dia às 10h
-│
-│  💡 _${prefix}abrirgp diario 07:00_
-│  ↳ Abre todo dia às 7h da manhã
-│
-│  *2️⃣ Data específica (uma vez):*
-│  ${prefix}abrirgp data DD/MM/AAAA HH:MM
-│
-│  💡 _${prefix}abrirgp data 25/03/2026 08:00_
-│  ↳ Abre só nesta data/hora
-│  ↳ Auto-removido após executar
-│
-╭── ⚙️ *FUNCIONAMENTO* ──────────
-│
-│  ⏱️ Verifica a cada *60 segundos*
-│  🌎 Fuso: *Brasília (UTC-3)*
-│  📢 Ao abrir, *menciona todos*
-│  📊 Pode ter *vários* horários
-│  🆔 Cada horário tem um *ID único*
-│
-╭── 🛠️ *TODOS OS COMANDOS* ──────────
-│
-│  🔓 *${prefix}abrirgp* ─ Programar abertura
-│  🔒 *${prefix}fechargp* ─ Programar fechamento
-│  📋 *${prefix}listahorarios* ─ Ver programações
-│  🗑️ *${prefix}delhorario <ID>* ─ Remover 1
-│  ♻️ *${prefix}zerarhorarios* ─ Limpar todos
-│
-╭── 💡 *DICA* ──────────
-│
-│  Ao criar um horário, o bot mostra
-│  o 🆔 ID. Guarde-o caso queira
-│  remover depois com ${prefix}delhorario`;
-          try {
-            await conn.sendMessage(
-              from,
-              {
-                image: {
-                  url: "https://images.unsplash.com/photo-1529156069898-49953e39b3ac?w=800&q=90",
-                },
-                caption: _iabTxt,
-              },
-              { quoted: info },
-            );
-          } catch {
-            reply(_iabTxt);
-          }
-          break;
+          return reply(
+            `🔓 *Abrir grupo automático*\n\n> Informe apenas o tempo e a unidade:\n• \`${prefix}abrirgp 30s\` (30 segundos)\n• \`${prefix}abrirgp 15m\` (15 minutos)\n• \`${prefix}abrirgp 2h\` (2 horas)\n\n> Ver ativos: \`${prefix}listahorarios\` · Cancelar: \`${prefix}delhorario abrir\``,
+          );
         }
 
         // ═══ FIM SISTEMA DE HORÁRIOS ═══
@@ -12082,94 +11609,6 @@ Conselhos Bíblico para você:
           }
           break;
 
-        case "abrirgp":
-          if (!isGroup)
-            return reply("Somente sm grupo pode-se usar este comando.");
-          if (!isGroupAdmins)
-            return reply(
-              "Somente adminstradores do grupo podem usar este comando.",
-            );
-          if (!isBotGroupAdmins)
-            return reply("O bot não é adminstrador do grupo.");
-          if (!q)
-            return reply(`Retorne após o comando o tempo em que o grupo abrirá, seguindo os exemplos:
-${prefix + command} 12:00 _(horário exato)_
-ou
-${prefix + command} 4h _(daqui a 4 horas a frente)_`);
-          letra = q.slice(q.length - 1, q.length).toLowerCase();
-          if (letra == `s`) {
-            nmr = Number(q.slice(0, q.length - 1));
-            mention(
-              `*Sucesso @${sender.split("@")[0]
-              }, o grupo ${groupName} será aberto em ${q}* ✔`,
-            );
-            setTimeout(async () => {
-              conn.groupSettingUpdate(from, "not_announcement");
-              await sleep(2500);
-              conn.sendMessage(from, {
-                text: `[❕] *O grupo foi aberto com sucesso após ${q}* ✔`,
-              });
-            }, nmr * 1000);
-          } else {
-            addOpenCloseGP(from, q, sender, `open`);
-            last = getLastOpenCloseGP(from);
-            day = last.dias;
-            mention(
-              `*Sucesso @${sender.split("@")[0]
-              }, o grupo ${groupName} será aberto ${last.dias > 0
-                ? sendFutureTime([{ valor: last.dias, type: `days` }])
-                  .toLowerCase()
-                  .split(` `)[0] + ` `
-                : ``
-              }às ${last.hora}* ✔`,
-            );
-          }
-          break;
-
-        case "fechargp":
-          if (!isGroup)
-            return reply("Somente sm grupo pode-se usar este comando.");
-          if (!isGroupAdmins)
-            return reply(
-              "Somente adminstradores do grupo podem usar este comando.",
-            );
-          if (!isBotGroupAdmins)
-            return reply("O bot não é adminstrador do grupo.");
-          if (!q)
-            return reply(`Retorne após o comando o tempo em que o grupo fechará, seguindo os exemplos:
-${prefix + command} 12:00 _(horário exato)_
-ou
-${prefix + command} 4h _(daqui a 4 horas a frente)_`);
-          letra = q.slice(q.length - 1, q.length).toLowerCase();
-          if (letra == `s`) {
-            nmr = Number(q.slice(0, q.length - 1));
-            mention(
-              `*Sucesso @${sender.split("@")[0]
-              }, o grupo ${groupName} será fechado em ${q}* ✔`,
-            );
-            setTimeout(async () => {
-              conn.groupSettingUpdate(from, "announcement");
-              await sleep(2500);
-              conn.sendMessage(from, {
-                text: `[❗] *O grupo foi fechado com sucesso após ${q}* ❌`,
-              });
-            }, nmr * 1000);
-          } else {
-            addOpenCloseGP(from, q, sender, `close`);
-            last = getLastOpenCloseGP(from);
-            day = last.dias;
-            mention(
-              `*Sucesso @${sender.split("@")[0]
-              }, o grupo ${groupName} será fechado ${last.dias > 0
-                ? sendFutureTime([{ valor: last.dias, type: `days` }])
-                  .toLowerCase()
-                  .split(` `)[0] + ` `
-                : ``
-              }às ${last.hora}* ⏱`,
-            );
-          }
-          break;
-
         case "startpaid":
         case "stoppaid":
           if (!isGroup) return reply("Somente em grupos");
@@ -12289,8 +11728,6 @@ ${prefix + command} 1h`);
           reply(`Horário pagante deletado com sucesso 🐅`);
           break;
 
-        case "listahorarios":
-        case "listahorario":
         case "listpaid":
         case "paidlist":
           if (!isGroup) return reply("Somente em grupos");
@@ -17509,6 +16946,7 @@ aqui, boa sorte..`);
 │  Simih2 (IA+): ${isSimi2 ? "✅" : "❌"} ─ ${prefix}simih2
 │  🧠 IA Aleatory: ${dataGp[0]?.iaAleatory ? "✅" : "❌"} ─ ${prefix}iaaleatory
 │  Auto Baixar: ${dataGp[0]?.autobaixar ? "✅" : "❌"} ─ ${prefix}autobaixar
+│  Auto Aceitar: ${dataGp[0]?.autoaceitar ? "✅" : "❌"} ─ ${prefix}autoaceitar
 │
 │────── 📋 *OUTROS* ──────
 │  Cargo X9: ${isx9 ? "✅" : "❌"} ─ ${prefix}x9
@@ -17607,33 +17045,6 @@ aqui, boa sorte..`);
 ┃ após reiniciar o bot.
 ┃
 ╰──────────────────────────────────╯`);
-          break;
-        }
-
-        case "infoaceitar": {
-          reply(`╭──── ℹ️ *INFO: !aceitar* ────╮
-┃
-┃ 📋 *O que faz:*
-┃ Aprova solicitações de entrada
-┃ pendentes no grupo.
-┃
-┃ 👤 *Quem pode usar:*
-┃ Apenas ADMs do grupo (e o bot
-┃ precisa ser ADM também).
-┃
-┃ ⚙️ *Ativação:*
-┃ Requer modo "Aprovação de novos
-┃ participantes" ativado no grupo.
-┃
-┃ 📌 *Formas de uso:*
-┃ ▸ ${prefix}aceitar → Aprova TODOS
-┃ ▸ ${prefix}aceitar 5 → Aprova os 5 primeiros
-┃ ▸ ${prefix}aceitar @usuario → Aprova específico
-┃ ▸ ${prefix}aceitar 551199999999 → Aprova por número
-┃
-┃ 💡 Dica: Use *${prefix}solicitacoes* para
-┃ ver quem está na fila de espera!
-╰──────────────────────────────╯`);
           break;
         }
 
@@ -17892,6 +17303,78 @@ aqui, boa sorte..`);
           break;
         }
 
+        // ─── INFORMAÇÕES DO SISTEMA AUTOACEITAR (EXCLUSIVAMENTE INFORMATIVO) ───
+        case "infoaceitar": {
+          const _infoAceitarTxt = [
+            `╭── ✅ *GUIA — AUTOACEITAR* ──╮`,
+            ``,
+            `O *Autoaceitar* aprova automaticamente as solicitações de entrada pendentes no grupo, mantendo uma fila organizada e segura.`,
+            ``,
+            `▸ *Como ativar / desativar*`,
+            `> Envie \`${prefix}autoaceitar\` para ligar.`,
+            `> Envie \`${prefix}autoaceitar\` novamente para desligar.`,
+            ``,
+            `▸ *Como funciona a fila*`,
+            `> • Ordem rigorosa de chegada (quem pediu primeiro entra primeiro).`,
+            `> • Intervalo aleatório individual entre *5 e 60 segundos* sorteado antes de cada aprovação.`,
+            `> • Aprova uma pessoa por vez e continua monitorando novas solicitações enquanto estiver ativado.`,
+            ``,
+            `▸ *Aprovação silenciosa*`,
+            `> • Nenhuma mensagem de boas-vindas, menção ou aviso é enviada ao aprovar automaticamente.`,
+            ``,
+            `▸ *Permissão*`,
+            `> • Somente *administradores* do grupo podem ativar ou desativar o sistema.`,
+            ``,
+            `╰────────────────────────╯`,
+          ].join("\n");
+          return reply(_infoAceitarTxt);
+        }
+
+        // ─── AUTO ACEITAR SOLICITAÇÕES (INTERRUPTOR TOGGLE PARA ADMS) ───
+        case "autoaceitar": {
+          if (!isGroup) return reply(Res_SoGrupo);
+          if (!isGroupAdmins) return reply(Res_SoAdm);
+          if (!isBotGroupAdmins) return reply(Res_BotADM);
+
+          try {
+            const { enabled } = toggleAutoAceitar(from, { dataGpRef: dataGp });
+
+            if (enabled) {
+              let pendentesInfo = "";
+              const checkPend = await fetchPendingRequestsSafe(conn, from, {
+                maxRetries: 1,
+                retryBaseMs: 1000,
+              });
+              if (checkPend.ok) {
+                const qtd = checkPend.list.length;
+                pendentesInfo =
+                  qtd > 0
+                    ? `📋 *${qtd}* solicitação(ões) na fila por ordem de chegada.\n`
+                    : `📋 Nenhuma solicitação pendente — monitorando novas entradas.\n`;
+              } else if (checkPend.permissionError) {
+                pendentesInfo = `⚠️ Verifique se a aprovação de membros está ativa e se o bot é ADM.\n`;
+              }
+
+              triggerAutoAceitarCheck(from, conn).catch((errAuto) =>
+                console.error("[AUTOACEITAR] Erro na verificação inicial:", errAuto?.message || errAuto),
+              );
+
+              return reply(
+                `✅ *Auto Aceitar ativado!*\n\n${pendentesInfo}> Aprovação silenciosa por ordem de chegada (intervalo aleatório de *5 a 60s* por pessoa).\n> Envie *${prefix}autoaceitar* novamente para desativar · *${prefix}infoaceitar* para detalhes.`,
+              );
+            } else {
+              stopAutoAceitarForGroup(from);
+              return reply(
+                `🛑 *Auto Aceitar desativado!*\n\n> Novas aprovações automáticas interrompidas imediatamente.\n> Envie *${prefix}autoaceitar* novamente para reativar.`,
+              );
+            }
+          } catch (e) {
+            console.error("[AUTOACEITAR] Erro:", e);
+            return reply(`❌ Erro ao alterar o Auto Aceitar: ${e.message || e}`);
+          }
+          break;
+        }
+
         // ─── ACEITAR PEDIDOS PENDENTES (TODOS, QUANTIDADE OU ESPECÍFICO) ───
         case "aceitar":
         case "aceitar_todos":
@@ -17901,135 +17384,134 @@ aqui, boa sorte..`);
           if (!isBotGroupAdmins) return reply(Res_BotADM);
 
           try {
-            reply("⏳ Verificando solicitações pendentes...");
-            let pendentes = [];
-            try {
-              pendentes = await conn.groupRequestParticipantsList(from);
-            } catch (errReq) {
+            const fetched = await fetchPendingRequestsSafe(conn, from, {
+              maxRetries: 2,
+              retryBaseMs: 1200,
+            });
+            if (!fetched.ok) {
               return reply(
-                `⚠️ *Modo de aprovação inativo ou erro na consulta!*\n\nCertifique-se de que a aprovação de membros está ativada no grupo.\n\nDetalhes: ${errReq?.message || errReq}`,
+                `⚠️ *Modo de aprovação inativo ou erro na consulta!*\n\nCertifique-se de que a aprovação de membros está ativada no grupo.\n\nDetalhes: ${fetched.error?.message || fetched.error || "Erro desconhecido"}`,
               );
             }
 
+            const pendentes = fetched.list;
             if (!Array.isArray(pendentes) || pendentes.length === 0) {
               return reply(
                 `✅ *Nenhum pedido pendente!*\n\nNão há nenhuma solicitação de entrada aguardando aprovação neste grupo.`,
               );
             }
 
-            // Helper de extração segura de JID do item pendente
-            const getJidFromP = (p) => {
-              if (!p) return null;
-              if (typeof p === "string") {
-                return p.includes("@") ? p : `${p.replace(/\D/g, "")}@s.whatsapp.net`;
-              }
-              const raw = p.jid || p.phoneNumber || p.pn || p.id;
-              if (!raw) return null;
-              if (String(raw).includes("@")) return String(raw);
-              return `${String(raw).replace(/\D/g, "")}@s.whatsapp.net`;
-            };
+            const admMention = resolveMentionForMember(
+              sender,
+              groupMembers,
+              info?.key?.participantAlt,
+            );
 
-            const getNumFromP = (p) => {
-              const j = getJidFromP(p);
-              return j ? String(j).split("@")[0].replace(/\D/g, "") : "";
-            };
-
-            // 1. Verificar se o admin indicou um membro específico (@menção ou número de telefone)
-            let alvoEspecificoNum = null;
+            let alvoEspecifico = null;
             if (info.message?.extendedTextMessage?.contextInfo?.mentionedJid?.length > 0) {
-              alvoEspecificoNum = info.message.extendedTextMessage.contextInfo.mentionedJid[0]
-                .split("@")[0].replace(/\D/g, "");
+              alvoEspecifico = info.message.extendedTextMessage.contextInfo.mentionedJid[0];
             } else if (q && /@(\d+)/.test(q)) {
-              alvoEspecificoNum = q.match(/@(\d+)/)[1].replace(/\D/g, "");
+              alvoEspecifico = q.match(/@(\d+)/)[1];
             } else if (q && q.trim().replace(/\D/g, "").length >= 8) {
-              alvoEspecificoNum = q.trim().replace(/\D/g, "");
+              alvoEspecifico = q.trim().replace(/\D/g, "");
             }
 
-            // 2. Se for alvo específico:
-            if (alvoEspecificoNum) {
-              const itemAlvo = pendentes.find((p) => {
-                const num = getNumFromP(p);
-                return num === alvoEspecificoNum || num.endsWith(alvoEspecificoNum.slice(-8));
-              });
+            if (alvoEspecifico) {
+              const itemAlvo = findMatchingPendingRequest(pendentes, alvoEspecifico);
+              const alvoDigits =
+                extractRequestDigits(itemAlvo) ||
+                String(alvoEspecifico).split("@")[0].replace(/\D/g, "");
 
               if (!itemAlvo) {
                 return reply(
-                  `❌ O usuário @${alvoEspecificoNum} não foi encontrado na fila de solicitações pendentes!\n\n💡 Use *${prefix}solicitacoes* para ver a fila atual.`,
-                  { mentions: [`${alvoEspecificoNum}@s.whatsapp.net`] },
+                  `❌ O usuário @${alvoDigits} não foi encontrado na fila de solicitações pendentes!\n\n💡 Use *${prefix}solicitacoes* para ver a fila atual.`,
+                  { mentions: alvoDigits ? [`${alvoDigits}@s.whatsapp.net`] : [] },
                 );
               }
 
-              const jidAlvo = getJidFromP(itemAlvo);
-              const resUpdate = await conn.groupRequestParticipantsUpdate(
-                from,
-                [jidAlvo],
-                "approve",
-              );
+              const report = await processJoinRequests({
+                conn,
+                groupId: from,
+                action: "approve",
+                mode: "manual",
+                preloadedPending: pendentes.map((p) => p.raw || p.jid),
+                targetQuery: itemAlvo.jid,
+              });
 
-              const deuCerto = resUpdate.some((r) => r.status === "200" || !r.status || r.status === 200);
-              const admNum = sender.split("@")[0];
-
-              if (deuCerto) {
+              if (report.succeeded > 0) {
                 return await conn.sendMessage(
                   from,
                   {
-                    text: `✅ *Solicitação Aprovada!*\n\n👤 ADM responsável: @${admNum}\n🎉 Novo membro: @${alvoEspecificoNum}\n\nSeja muito bem-vindo(a) ao grupo! 🚀`,
-                    mentions: [sender, `${alvoEspecificoNum}@s.whatsapp.net`, jidAlvo].filter(Boolean),
+                    text: `✅ *Solicitação Aprovada!*\n\n👤 ADM responsável: ${admMention.tag}\n🎉 Novo membro: @${alvoDigits}\n\nSeja muito bem-vindo(a) ao grupo! 🚀`,
+                    mentions: [admMention.mentionJid, itemAlvo.jid, `${alvoDigits}@s.whatsapp.net`].filter(Boolean),
                   },
                   { quoted: info },
                 );
-              } else {
-                return reply(`⚠️ Não foi possível aprovar @${alvoEspecificoNum}. Pode ser que a solicitação tenha expirado.`);
               }
+              if (report.skippedAlreadyGone > 0) {
+                return reply(
+                  `ℹ️ A solicitação de @${alvoDigits} já havia sido aprovada, recusada ou cancelada.`,
+                  { mentions: alvoDigits ? [`${alvoDigits}@s.whatsapp.net`] : [] },
+                );
+              }
+              return reply(
+                `⚠️ Não foi possível aprovar @${alvoDigits}.${report.failedDetails?.[0]?.reason ? `\nMotivo: ${report.failedDetails[0].reason}` : ""}`,
+                { mentions: alvoDigits ? [`${alvoDigits}@s.whatsapp.net`] : [] },
+              );
             }
 
-            // 3. Se for quantidade/limite (ex: !aceitar 5)
-            const limiteQ = (q && /^\d+$/.test(q.trim()) && parseInt(q.trim()) <= 300)
-              ? parseInt(q.trim())
-              : null;
+            const limiteQ =
+              q && /^\d+$/.test(q.trim()) && parseInt(q.trim(), 10) > 0
+                ? Math.min(parseInt(q.trim(), 10), 1000)
+                : null;
+            const qtdAlvo = limiteQ
+              ? Math.min(limiteQ, pendentes.length)
+              : pendentes.length;
 
-            const pendentesSlice = limiteQ
-              ? pendentes.slice(0, limiteQ)
-              : pendentes;
-            const restantes = limiteQ
-              ? Math.max(0, pendentes.length - limiteQ)
-              : 0;
-
-            const jids = pendentesSlice.map(getJidFromP).filter(Boolean);
-            if (jids.length === 0) {
-              return reply(`⚠️ Não foi possível obter os identificadores dos solicitantes.`);
+            if (qtdAlvo > 1) {
+              await reply(
+                `⏳ Processando *${qtdAlvo}* solicitação(ões) em fila segura (uma por vez)...\n> Aguarde o relatório final.`,
+              );
             }
 
-            const resultados = await conn.groupRequestParticipantsUpdate(
-              from,
-              jids,
-              "approve",
-            );
+            const report = await processJoinRequests({
+              conn,
+              groupId: from,
+              action: "approve",
+              mode: "manual",
+              preloadedPending: pendentes.map((p) => p.raw || p.jid),
+              limit: limiteQ,
+            });
 
-            const aprovados = resultados.filter(
-              (r) => r.status === "200" || !r.status || r.status === 200,
-            );
-            const falhas = resultados.filter(
-              (r) => r.status !== "200" && r.status && r.status !== 200,
-            );
+            if (report.permissionError) {
+              return reply(
+                `⚠️ *Processamento interrompido por permissão!*\n\nCertifique-se de que o bot continua como administrador e que a aprovação de membros está ativa.\n✅ Aprovados antes da parada: *${report.succeeded}*`,
+              );
+            }
 
-            const admNum = sender.split("@")[0];
-            let txt = `✅ *Pedidos de Entrada Aprovados!*\n\n`;
-            txt += `👤 ADM responsável: @${admNum}\n`;
-            txt += `📊 Total processado: *${jids.length}* pedido(s)\n`;
-            txt += `✅ Aprovados com sucesso: *${aprovados.length}*\n`;
-            if (falhas.length > 0) txt += `⚠️ Falhas: *${falhas.length}*\n`;
-            if (restantes > 0)
-              txt += `⏳ Ainda pendentes: *${restantes}* solicitação(ões)\n`;
-            txt += `\n🎉 Sejam todos muito bem-vindos ao grupo!`;
+            let txt = `✅ *Processamento de Aprovações Concluído!*\n\n`;
+            txt += `👤 ADM responsável: ${admMention.tag}\n`;
+            txt += `📊 Fila processada: *${report.requested}* pedido(s)\n`;
+            txt += `✅ Aprovados com sucesso: *${report.succeeded}*\n`;
+            if (report.skippedAlreadyGone > 0)
+              txt += `ℹ️ Já processados/cancelados: *${report.skippedAlreadyGone}*\n`;
+            if (report.failed > 0) txt += `⚠️ Falhas: *${report.failed}*\n`;
+            if (report.remaining > 0)
+              txt += `⏳ Ainda pendentes no grupo: *${report.remaining}*\n`;
+            if (report.succeeded > 0) {
+              txt += `\n🎉 Sejam todos muito bem-vindos ao grupo!`;
+            }
 
-            const aprovadosJids = aprovados.map((r) => r.jid).filter(Boolean);
+            const mentionsOut = [
+              admMention.mentionJid,
+              ...(report.succeededJids || []).slice(0, 30),
+            ].filter(Boolean);
 
             await conn.sendMessage(
               from,
               {
                 text: txt,
-                mentions: [sender, ...aprovadosJids],
+                mentions: mentionsOut,
               },
               { quoted: info },
             );
@@ -18049,133 +17531,129 @@ aqui, boa sorte..`);
           if (!isBotGroupAdmins) return reply(Res_BotADM);
 
           try {
-            reply("⏳ Verificando solicitações pendentes...");
-            let pendentes = [];
-            try {
-              pendentes = await conn.groupRequestParticipantsList(from);
-            } catch (errReq) {
+            const fetched = await fetchPendingRequestsSafe(conn, from, {
+              maxRetries: 2,
+              retryBaseMs: 1200,
+            });
+            if (!fetched.ok) {
               return reply(
-                `⚠️ *Modo de aprovação inativo ou erro na consulta!*\n\nCertifique-se de que a aprovação de membros está ativada no grupo.\n\nDetalhes: ${errReq?.message || errReq}`,
+                `⚠️ *Modo de aprovação inativo ou erro na consulta!*\n\nCertifique-se de que a aprovação de membros está ativada no grupo.\n\nDetalhes: ${fetched.error?.message || fetched.error || "Erro desconhecido"}`,
               );
             }
 
+            const pendentes = fetched.list;
             if (!Array.isArray(pendentes) || pendentes.length === 0) {
               return reply(
                 `✅ *Nenhum pedido pendente!*\n\nNão há nenhuma solicitação de entrada aguardando aprovação neste grupo.`,
               );
             }
 
-            // Helper de extração segura de JID do item pendente
-            const getJidFromP = (p) => {
-              if (!p) return null;
-              if (typeof p === "string") {
-                return p.includes("@") ? p : `${p.replace(/\D/g, "")}@s.whatsapp.net`;
-              }
-              const raw = p.jid || p.phoneNumber || p.pn || p.id;
-              if (!raw) return null;
-              if (String(raw).includes("@")) return String(raw);
-              return `${String(raw).replace(/\D/g, "")}@s.whatsapp.net`;
-            };
+            const admMention = resolveMentionForMember(
+              sender,
+              groupMembers,
+              info?.key?.participantAlt,
+            );
 
-            const getNumFromP = (p) => {
-              const j = getJidFromP(p);
-              return j ? String(j).split("@")[0].replace(/\D/g, "") : "";
-            };
-
-            // 1. Verificar se o admin indicou um membro específico (@menção ou número de telefone)
-            let alvoEspecificoNum = null;
+            let alvoEspecifico = null;
             if (info.message?.extendedTextMessage?.contextInfo?.mentionedJid?.length > 0) {
-              alvoEspecificoNum = info.message.extendedTextMessage.contextInfo.mentionedJid[0]
-                .split("@")[0].replace(/\D/g, "");
+              alvoEspecifico = info.message.extendedTextMessage.contextInfo.mentionedJid[0];
             } else if (q && /@(\d+)/.test(q)) {
-              alvoEspecificoNum = q.match(/@(\d+)/)[1].replace(/\D/g, "");
+              alvoEspecifico = q.match(/@(\d+)/)[1];
             } else if (q && q.trim().replace(/\D/g, "").length >= 8) {
-              alvoEspecificoNum = q.trim().replace(/\D/g, "");
+              alvoEspecifico = q.trim().replace(/\D/g, "");
             }
 
-            // 2. Se for alvo específico:
-            if (alvoEspecificoNum) {
-              const itemAlvo = pendentes.find((p) => {
-                const num = getNumFromP(p);
-                return num === alvoEspecificoNum || num.endsWith(alvoEspecificoNum.slice(-8));
-              });
+            if (alvoEspecifico) {
+              const itemAlvo = findMatchingPendingRequest(pendentes, alvoEspecifico);
+              const alvoDigits =
+                extractRequestDigits(itemAlvo) ||
+                String(alvoEspecifico).split("@")[0].replace(/\D/g, "");
 
               if (!itemAlvo) {
                 return reply(
-                  `❌ O usuário @${alvoEspecificoNum} não foi encontrado na fila de solicitações pendentes!\n\n💡 Use *${prefix}solicitacoes* para ver a fila atual.`,
-                  { mentions: [`${alvoEspecificoNum}@s.whatsapp.net`] },
+                  `❌ O usuário @${alvoDigits} não foi encontrado na fila de solicitações pendentes!\n\n💡 Use *${prefix}solicitacoes* para ver a fila atual.`,
+                  { mentions: alvoDigits ? [`${alvoDigits}@s.whatsapp.net`] : [] },
                 );
               }
 
-              const jidAlvo = getJidFromP(itemAlvo);
-              const resUpdate = await conn.groupRequestParticipantsUpdate(
-                from,
-                [jidAlvo],
-                "reject",
-              );
+              const report = await processJoinRequests({
+                conn,
+                groupId: from,
+                action: "reject",
+                mode: "manual",
+                preloadedPending: pendentes.map((p) => p.raw || p.jid),
+                targetQuery: itemAlvo.jid,
+              });
 
-              const deuCerto = resUpdate.some((r) => r.status === "200" || !r.status || r.status === 200);
-              const admNum = sender.split("@")[0];
-
-              if (deuCerto) {
+              if (report.succeeded > 0) {
                 return await conn.sendMessage(
                   from,
                   {
-                    text: `❌ *Solicitação Recusada!*\n\n👤 ADM responsável: @${admNum}\n🚫 Usuário recusado: @${alvoEspecificoNum}\n\nA solicitação de entrada foi rejeitada com sucesso.`,
-                    mentions: [sender, `${alvoEspecificoNum}@s.whatsapp.net`],
+                    text: `❌ *Solicitação Recusada!*\n\n👤 ADM responsável: ${admMention.tag}\n🚫 Usuário recusado: @${alvoDigits}\n\nA solicitação de entrada foi rejeitada com sucesso.`,
+                    mentions: [admMention.mentionJid, itemAlvo.jid, `${alvoDigits}@s.whatsapp.net`].filter(Boolean),
                   },
                   { quoted: info },
                 );
-              } else {
-                return reply(`⚠️ Não foi possível recusar @${alvoEspecificoNum}. Pode ser que o pedido já tenha sido alterado.`);
               }
+              if (report.skippedAlreadyGone > 0) {
+                return reply(
+                  `ℹ️ A solicitação de @${alvoDigits} já havia sido aprovada, recusada ou cancelada.`,
+                  { mentions: alvoDigits ? [`${alvoDigits}@s.whatsapp.net`] : [] },
+                );
+              }
+              return reply(
+                `⚠️ Não foi possível recusar @${alvoDigits}.${report.failedDetails?.[0]?.reason ? `\nMotivo: ${report.failedDetails[0].reason}` : ""}`,
+                { mentions: alvoDigits ? [`${alvoDigits}@s.whatsapp.net`] : [] },
+              );
             }
 
-            // 3. Se for quantidade/limite (ex: !recusar 3)
-            const limiteRecusar = (q && /^\d+$/.test(q.trim()) && parseInt(q.trim()) <= 300)
-              ? parseInt(q.trim())
-              : null;
+            const limiteRecusar =
+              q && /^\d+$/.test(q.trim()) && parseInt(q.trim(), 10) > 0
+                ? Math.min(parseInt(q.trim(), 10), 1000)
+                : null;
+            const qtdAlvo = limiteRecusar
+              ? Math.min(limiteRecusar, pendentes.length)
+              : pendentes.length;
 
-            const pendentesSliceR = limiteRecusar
-              ? pendentes.slice(0, limiteRecusar)
-              : pendentes;
-            const restantesR = limiteRecusar
-              ? Math.max(0, pendentes.length - limiteRecusar)
-              : 0;
-
-            const jids = pendentesSliceR.map(getJidFromP).filter(Boolean);
-            if (jids.length === 0) {
-              return reply(`⚠️ Não foi possível obter os identificadores dos solicitantes.`);
+            if (qtdAlvo > 1) {
+              await reply(
+                `⏳ Recusando *${qtdAlvo}* solicitação(ões) em fila segura (uma por vez)...\n> Aguarde o relatório final.`,
+              );
             }
 
-            const resultados = await conn.groupRequestParticipantsUpdate(
-              from,
-              jids,
-              "reject",
-            );
+            const report = await processJoinRequests({
+              conn,
+              groupId: from,
+              action: "reject",
+              mode: "manual",
+              preloadedPending: pendentes.map((p) => p.raw || p.jid),
+              limit: limiteRecusar,
+            });
 
-            const recusados = resultados.filter(
-              (r) => r.status === "200" || !r.status || r.status === 200,
-            );
-            const falhas = resultados.filter(
-              (r) => r.status !== "200" && r.status && r.status !== 200,
-            );
+            if (report.permissionError) {
+              return reply(
+                `⚠️ *Processamento interrompido por permissão!*\n\nCertifique-se de que o bot continua como administrador e que a aprovação de membros está ativa.\n❌ Recusados antes da parada: *${report.succeeded}*`,
+              );
+            }
 
-            const admNum = sender.split("@")[0];
-            let txt = `❌ *Pedidos de Entrada Recusados!*\n\n`;
-            txt += `👤 ADM responsável: @${admNum}\n`;
-            txt += `📊 Total processado: *${jids.length}* pedido(s)\n`;
-            txt += `❌ Recusados com sucesso: *${recusados.length}*\n`;
-            if (falhas.length > 0) txt += `⚠️ Falhas: *${falhas.length}*\n`;
-            if (restantesR > 0)
-              txt += `⏳ Ainda pendentes: *${restantesR}* solicitação(ões)\n`;
-            txt += `\n🔒 Entrada negada aos solicitantes processados.`;
+            let txt = `❌ *Processamento de Recusas Concluído!*\n\n`;
+            txt += `👤 ADM responsável: ${admMention.tag}\n`;
+            txt += `📊 Fila processada: *${report.requested}* pedido(s)\n`;
+            txt += `❌ Recusados com sucesso: *${report.succeeded}*\n`;
+            if (report.skippedAlreadyGone > 0)
+              txt += `ℹ️ Já processados/cancelados: *${report.skippedAlreadyGone}*\n`;
+            if (report.failed > 0) txt += `⚠️ Falhas: *${report.failed}*\n`;
+            if (report.remaining > 0)
+              txt += `⏳ Ainda pendentes no grupo: *${report.remaining}*\n`;
+            if (report.succeeded > 0) {
+              txt += `\n🔒 Entrada negada aos solicitantes processados.`;
+            }
 
             await conn.sendMessage(
               from,
               {
                 text: txt,
-                mentions: [sender],
+                mentions: [admMention.mentionJid].filter(Boolean),
               },
               { quoted: info },
             );
@@ -19355,7 +18833,7 @@ _Estamos prontos para atender você!_ 🚀
           }
 
           // Verificar se já está mutado
-          if (isMuted(from, _muteAlvo)) {
+          if (isMuted(from, _muteAlvo, groupMembers)) {
             const _mutados = getMutedUsers(from);
             const _infoMut = _mutados.find(
               (m) => m.jid === normalizeJid(_muteAlvo) || m.number === _muteNum,
@@ -19407,6 +18885,7 @@ _Estamos prontos para atender você!_ 🚀
             _muteReason,
             _muteDurationMs,
             _muteDurationTxt,
+            { groupMembers },
           );
 
           if (!_muteOk) {
@@ -19439,6 +18918,7 @@ _Estamos prontos para atender você!_ 🚀
         case "desmute":
         case "delmute":
         case "desmutar":
+        case "dessilenciar":
         case "unmute": {
           if (!isGroup)
             return reply(`❌ Este comando só funciona em *grupos*.`);
@@ -19490,7 +18970,7 @@ _Estamos prontos para atender você!_ 🚀
           }
           const _unDisplay = extractNumber(_unJid);
 
-          const _unmuteData = unmuteUser(from, _unmuteAlvo);
+          const _unmuteData = unmuteUser(from, _unmuteAlvo, groupMembers);
           if (!_unmuteData) {
             await conn.sendMessage(
               from,

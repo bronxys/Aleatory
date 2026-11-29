@@ -119,13 +119,15 @@ const adms = (prefix, sender) => {
 │ 么 ${prefix}addautoban
 │ 么 ${prefix}aceitar
 │ 么 ${prefix}recusar
+│ 么 ${prefix}autoaceitar
+│ 么 ${prefix}infoaceitar
 │ 么 ${prefix}solicitacoes
 │ 么 ${prefix}aviso "texto"
 │ 么 ${prefix}listaavisos
 │ 么 ${prefix}removeraviso
 │ 么 ${prefix}limparavisos
-│ 么 ${prefix}fechargp
-│ 么 ${prefix}abrirgp
+│ 么 ${prefix}fechargp "tempo"
+│ 么 ${prefix}abrirgp "tempo"
 │ 么 ${prefix}listahorarios
 │ 么 ${prefix}delhorario
 │ 么 ${prefix}linkgp

@@ -606,14 +606,6 @@ function initializeSchedulers() {
     }
 
     try {
-      const { initAbrirFecharScheduler } = require("./operacao/abrir-fechar-grupo/index.js");
-      initAbrirFecharScheduler();
-      active++;
-    } catch (e) {
-      console.error("[ABRIR/FECHAR] Erro ao iniciar scheduler:", e.message);
-    }
-
-    try {
       const { initBirthdayScheduler } = require("./dados/org/funcoes/aniversario.js");
       initBirthdayScheduler();
       active++;
@@ -632,6 +624,14 @@ function initializeSchedulers() {
       }
     } catch (e) {
       console.error("[ALUGUEL] Erro ao iniciar scheduler:", e.message);
+    }
+
+    try {
+      const { initAutoAceitarScheduler } = require("./dados/org/funcoes/autoaceitar.js");
+      initAutoAceitarScheduler();
+      active++;
+    } catch (e) {
+      console.error("[AUTOACEITAR] Erro ao iniciar scheduler:", e.message);
     }
   } finally {
     console.log = _origLog;
@@ -1044,6 +1044,7 @@ async function createConnection() {
         }
 
         // ─── SISTEMA X9: REVELAR ADM QUE ADICIONOU/APROVOU ─────────────
+        const { isAutoApprovedSilent } = require("./dados/org/funcoes/autoaceitar.js");
         const dirGroup = `./dados/grupos/${groupId}.json`;
         const botNumX9 = conn.user?.id?.split(":")[0] || "";
         const botLidX9 = conn.user?.lid?.split(":")[0] || "";
@@ -1058,6 +1059,7 @@ async function createConnection() {
               for (const p of (ale2.participants || [])) {
                 const pId = typeof p === "string" ? p : (p.phoneNumber || p.id || "");
                 const pNum = String(pId).split("@")[0];
+                if (isAutoApprovedSilent(groupId, [p, pId, pNum])) continue;
                 const pJid = pNum.includes("@") ? pId : `${pNum}@s.whatsapp.net`;
                 const autorJidFull = autorJid.includes("@") ? autorJid : `${autorNum}@s.whatsapp.net`;
 
@@ -1445,6 +1447,20 @@ async function createConnection() {
               continue;
             } else if (jsonGp[0].antifake && _phoneDigitsForFake && _phoneDigitsForFake.startsWith("55")) {
               console.log(`[ANTI-FAKE] Número brasileiro permitido: +${_phoneDigitsForFake}`);
+            }
+
+            // Aprovação silenciosa pelo /autoaceitar: NÃO enviar boas-vindas, menções nem notificações
+            if (
+              isAutoApprovedSilent(groupId, [
+                participant,
+                participantId,
+                participantMentionJid,
+                resolved.phoneJid,
+                resolved.lidJid,
+                participantNumber,
+              ])
+            ) {
+              continue;
             }
 
             if (isWelkom) {
