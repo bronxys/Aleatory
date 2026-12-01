@@ -60,6 +60,73 @@ const URL_REGEX =
 const BARE_DOMAIN_PATH_REGEX =
   /(?:^|\s)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|br|io|gg|me|tv|co|xyz|app|site|online|shop|link|ly)\b(?:\/[^\s]*)?/i;
 
+const MIN_CUSTOM_COOLDOWN_MS = 1000; // 1 segundo
+const MAX_CUSTOM_COOLDOWN_MS = 60 * 60 * 1000; // 1 hora (60 minutos)
+
+function formatAntiSpamDuration(ms) {
+  const totalSec = Math.max(1, Math.round((Number(ms) || 0) / 1000));
+  if (totalSec < 60) {
+    return `${totalSec} ${totalSec === 1 ? "segundo" : "segundos"}`;
+  }
+  const mins = Math.floor(totalSec / 60);
+  const remSec = totalSec % 60;
+  if (remSec === 0) {
+    return `${mins} ${mins === 1 ? "minuto" : "minutos"}`;
+  }
+  return `${mins}m ${remSec}s`;
+}
+
+/**
+ * Faz parse do tempo informado pelo ADM em !antispam <tempo>:
+ * Aceita: 5s, 15s, 1m, 2m, 30 segundos, 1 minuto, 1h, ou "padrao"/"default"/"reset".
+ */
+function parseAntiSpamTime(rawInput) {
+  if (typeof rawInput !== "string") return { ok: false, reason: "empty" };
+  const text = rawInput.trim();
+  if (!text) return { ok: false, reason: "empty" };
+
+  const norm = text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+
+  if (norm === "padrao" || norm === "default" || norm === "reset") {
+    return {
+      ok: true,
+      isDefault: true,
+      ms: DEFAULT_CONFIG.cmdCooldownMs,
+      label: formatAntiSpamDuration(DEFAULT_CONFIG.cmdCooldownMs),
+    };
+  }
+
+  const m = norm.match(
+    /^(\d+)\s*(s|seg|segs|segundo|segundos|m|min|mins|minuto|minutos|h|hr|hrs|hora|horas)$/,
+  );
+  if (!m) return { ok: false, reason: "invalid_format" };
+
+  const amount = parseInt(m[1], 10);
+  const unit = m[2];
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return { ok: false, reason: "non_positive" };
+  }
+
+  let mult = 1000;
+  if (unit.startsWith("m")) mult = 60 * 1000;
+  else if (unit.startsWith("h")) mult = 60 * 60 * 1000;
+
+  const ms = amount * mult;
+  if (ms < MIN_CUSTOM_COOLDOWN_MS || ms > MAX_CUSTOM_COOLDOWN_MS) {
+    return { ok: false, reason: "out_of_range" };
+  }
+
+  return {
+    ok: true,
+    isDefault: false,
+    ms,
+    label: formatAntiSpamDuration(ms),
+  };
+}
+
 function normalizeShortText(text) {
   if (typeof text !== "string") return "";
   return text
@@ -276,18 +343,31 @@ function evaluateAntiSpam({
   text = "",
   msgKey = null,
   now = Date.now(),
+  customCooldownMs = null,
   config = DEFAULT_CONFIG,
 }) {
   if (!groupId || !userKey) return { action: "allow" };
   const cfg = { ...DEFAULT_CONFIG, ...(config || {}) };
+  const hasCustomCooldown =
+    Number.isFinite(Number(customCooldownMs)) &&
+    Number(customCooldownMs) >= MIN_CUSTOM_COOLDOWN_MS;
+  const effectiveCmdMs = hasCustomCooldown
+    ? Math.min(Number(customCooldownMs), MAX_CUSTOM_COOLDOWN_MS)
+    : cfg.cmdCooldownMs;
+  // Quando o ADM define um tempo personalizado (ex: !antispam 5s / 15s / 1m),
+  // ele vale uniformemente para TODOS os comandos do bot (básicos, figurinhas, menus e play)
+  const effectiveMenuMs = hasCustomCooldown ? effectiveCmdMs : cfg.menuCooldownMs;
+  const effectivePlayMs = hasCustomCooldown ? effectiveCmdMs : cfg.playCooldownMs;
+
   const stateKey = `${groupId}_${userKey}`;
   const st = getOrCreateState(stateKey, now, cfg);
 
-  // ── 1) Cooldown por categoria de comando: Menus 30s · Play/Downloads 30s · Figurinhas/Básicos 12s ──
+  // ── 1) Cooldown de comandos por membro (padrão 12s / 30s ou tempo custom definido pelo ADM) ──
   if (isCmd) {
     const tier = classifyCommandCooldownTier(command);
-    const tierUntil =
-      tier === "menu"
+    const tierUntil = hasCustomCooldown
+      ? 0
+      : tier === "menu"
         ? st.menuCooldownUntil
         : tier === "play"
           ? st.playCooldownUntil
@@ -295,14 +375,15 @@ function evaluateAntiSpam({
     const activeUntil = Math.max(st.cmdCooldownUntil, tierUntil);
 
     if (now < activeUntil) {
-      const blockedByTier = tierUntil > st.cmdCooldownUntil ? tier : "basic";
-      const tierCooldownSec = Math.ceil(
-        (blockedByTier === "menu"
-          ? cfg.menuCooldownMs
+      const blockedByTier = !hasCustomCooldown && tierUntil > st.cmdCooldownUntil ? tier : "basic";
+      const appliedCooldownMs =
+        blockedByTier === "menu"
+          ? effectiveMenuMs
           : blockedByTier === "play"
-            ? cfg.playCooldownMs
-            : cfg.cmdCooldownMs) / 1000
-      );
+            ? effectivePlayMs
+            : effectiveCmdMs;
+      const tierCooldownSec = Math.ceil(appliedCooldownMs / 1000);
+      const tierCooldownLabel = formatAntiSpamDuration(appliedCooldownMs);
       const remainingSec = Math.max(1, Math.ceil((activeUntil - now) / 1000));
       // Controle estritamente individual por usuário e por grupo (1 aviso a cada 5 minutos)
       const shouldNotify = now >= st.cmdNoticeMutedUntil;
@@ -313,6 +394,7 @@ function evaluateAntiSpam({
         action: "cmd_cooldown",
         tier: blockedByTier,
         tierCooldownSec,
+        tierCooldownLabel,
         remainingSec,
         shouldNotify,
         shouldReact: true,
@@ -320,10 +402,10 @@ function evaluateAntiSpam({
       };
     }
 
-    // Comando liberado -> inicia cooldown geral (5s) + cooldown específico de menu/play (30s)
-    st.cmdCooldownUntil = now + cfg.cmdCooldownMs;
-    if (tier === "menu") st.menuCooldownUntil = now + cfg.menuCooldownMs;
-    else if (tier === "play") st.playCooldownUntil = now + cfg.playCooldownMs;
+    // Comando liberado -> inicia cooldown geral (e específico de menu/play quando no modo padrão)
+    st.cmdCooldownUntil = now + effectiveCmdMs;
+    if (tier === "menu") st.menuCooldownUntil = now + effectiveMenuMs;
+    else if (tier === "play") st.playCooldownUntil = now + effectivePlayMs;
     return { action: "allow" };
   }
 
@@ -481,6 +563,10 @@ function resetAntiSpamState(groupId, userKey) {
 
 module.exports = {
   DEFAULT_CONFIG,
+  MIN_CUSTOM_COOLDOWN_MS,
+  MAX_CUSTOM_COOLDOWN_MS,
+  parseAntiSpamTime,
+  formatAntiSpamDuration,
   containsLink,
   classifyAntiSpamMessage,
   classifyCommandCooldownTier,

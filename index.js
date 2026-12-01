@@ -67,6 +67,8 @@ const {
 } = require("./dados/org/funcoes/antipalavrao.js");
 const {
   DEFAULT_CONFIG: ANTISPAM_CFG,
+  parseAntiSpamTime,
+  formatAntiSpamDuration,
   isIgnoredForAntiSpam,
   evaluateAntiSpam,
   resetAntiSpamState,
@@ -2942,20 +2944,22 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
             messageObj: info.message,
             text: _asText,
             msgKey: info.key,
+            customCooldownMs: dataGp?.[0]?.antispamCooldownMs || null,
           });
 
-          // 1) Cooldown por categoria de comando (12s por membro · Menus/Play 30s · aviso 1x a cada 5 min + reação ⚠️)
+          // 1) Cooldown de comandos por membro (padrão 12s ou tempo definido pelo ADM · aviso 1x a cada 5 min + reação ⚠️)
           if (_asEval.action === "cmd_cooldown") {
             conn
               .sendMessage(from, { react: { text: "⚠️", key: info.key } })
               .catch(() => { });
             if (_asEval.shouldNotify) {
               const _tierSec = _asEval.tierCooldownSec || ANTISPAM_CFG.cmdCooldownMs / 1000;
+              const _tierLabel = _asEval.tierCooldownLabel || `${_tierSec} segundos`;
               await conn
                 .sendMessage(
                   from,
                   {
-                    text: `> ⚠️ Aguarde ${_tierSec} segundos, antispam ativo.`,
+                    text: `> ⚠️ Aguarde ${_tierLabel}, antispam ativo.`,
                   },
                   { quoted: info },
                 )
@@ -19446,9 +19450,10 @@ _Remove da lista negra global_
         // ══════════════════ SISTEMA ANTI-SPAM ══════════════════
 
 
-        // ── ADM: Ativar/Desativar Anti-Spam ──
+        // ── ADM: Ativar/Desativar ou Definir Tempo do Anti-Spam & Anti-Flood ──
         case "antispam":
-        case "antispan": {
+        case "antispan":
+        case "antiflood": {
           if (!isGroup) return reply(Res_SoGrupo);
           if (!isGroupAdmins && !SoDono) return reply(Res_SoAdm);
 
@@ -19459,22 +19464,62 @@ _Remove da lista negra global_
               _asData = JSON.parse(fs.readFileSync(_asFile, "utf8"));
               if (!Array.isArray(_asData) || !_asData[0]) _asData = [{}];
             }
-            const _asAtual = _asData[0].antispam === true;
-            _asData[0].antispam = !_asAtual;
-            fs.writeFileSync(_asFile, JSON.stringify(_asData, null, 2), "utf8");
-            if (dataGp?.[0]) dataGp[0].antispam = !_asAtual;
-            if (_asAtual) resetAntiSpamState(from);
 
+            const _asArg = q ? q.trim() : "";
+
+            // Se o ADM informou tempo (ex: !antispam 15s, !antispam 5s, !antispam 1m, !antispam padrao)
+            if (_asArg) {
+              const _parsed = parseAntiSpamTime(_asArg);
+              if (!_parsed.ok) {
+                return reply(
+                  `> ❌ Tempo inválido.\n` +
+                  `> Use: \`${prefix}antispam 5s\`, \`${prefix}antispam 15s\`, \`${prefix}antispam 1m\` ou \`${prefix}antispam padrao\` _(máx. 60m)_.`,
+                );
+              }
+
+              _asData[0].antispam = true;
+              _asData[0].antispamCooldownMs = _parsed.isDefault ? null : _parsed.ms;
+              fs.writeFileSync(_asFile, JSON.stringify(_asData, null, 2), "utf8");
+              if (dataGp?.[0]) {
+                dataGp[0].antispam = true;
+                dataGp[0].antispamCooldownMs = _asData[0].antispamCooldownMs;
+              }
+              resetAntiSpamState(from);
+
+              const _modoTempoTxt = _parsed.isDefault
+                ? `*12 segundos* _(padrão · menus/play 30s)_`
+                : `*${_parsed.label}* _(válido para todos os comandos)_`;
+
+              const _asCustomTxt =
+                `> 🛡️ *Anti-Spam & Anti-Flood ativados!*\n` +
+                `> ⏱️ Tempo entre comandos: ${_modoTempoTxt}\n` +
+                `> 🌊 Anti-Flood: *Ativo junto* _(links, vídeos, figurinhas, mídias e mensagens → ADV 3/3 = ban)_\n` +
+                `> 💡 Alterar tempo: \`${prefix}antispam 5s\` · \`${prefix}antispam 15s\` · \`${prefix}antispam 1m\` · \`${prefix}infospam\``;
+
+              await conn.sendMessage(from, { text: _asCustomTxt }, { quoted: info });
+              break;
+            }
+
+            // Sem argumento: toggle liga/desliga (preservando tempo customizado ou padrão 12s)
+            const _asAtual = _asData[0].antispam === true;
             const _asStatus = !_asAtual;
+            _asData[0].antispam = _asStatus;
+            fs.writeFileSync(_asFile, JSON.stringify(_asData, null, 2), "utf8");
+            if (dataGp?.[0]) dataGp[0].antispam = _asStatus;
+            resetAntiSpamState(from);
+
+            const _savedCustomMs = Number(_asData[0].antispamCooldownMs) || 0;
+            const _tempoAtivoTxt = _savedCustomMs
+              ? `*${formatAntiSpamDuration(_savedCustomMs)}* _(válido para todos os comandos)_`
+              : `*${ANTISPAM_CFG.cmdCooldownMs / 1000}s* _(padrão · menus/play ${ANTISPAM_CFG.menuCooldownMs / 1000}s)_`;
+
             const _asTxt = _asStatus
-              ? `> 🛡️ *Anti-Spam Rígido ativado*\n` +
-                `> ⚡ Comandos: *1 a cada ${ANTISPAM_CFG.cmdCooldownMs / 1000}s* por pessoa _(aviso 1x/min)_\n` +
-                `> 🔗 Links: *${ANTISPAM_CFG.linkLimit}* em *${ANTISPAM_CFG.linkWindowMs / 1000}s* · 🎬 Vídeos: *${ANTISPAM_CFG.videoLimit}* em *${ANTISPAM_CFG.videoWindowMs / 1000}s* → *ADV*\n` +
-                `> 🎭 Figurinhas: *${ANTISPAM_CFG.stickerLimit}* em *${ANTISPAM_CFG.stickerWindowMs / 1000}s* · 🖼️ Mídias: *${ANTISPAM_CFG.mediaLimit}* em *${ANTISPAM_CFG.mediaWindowMs / 1000}s* → *ADV*\n` +
-                `> 💬 Mensagens: *${ANTISPAM_CFG.msgLimit}* em *${ANTISPAM_CFG.msgWindowMs / 1000}s* _(ou ${ANTISPAM_CFG.repeatLimit} repetidas / ${ANTISPAM_CFG.mixedLimit} mistas)_ → *ADV*\n` +
-                `> 🔇 Avisos limitados a *1x por minuto/usuário* · *3/3 ADV* = ban · ADMs/dono isentos\n` +
-                `> 💡 Detalhes: \`${prefix}infoantispam\``
-              : `> 🔓 *Anti-Spam desativado*`;
+              ? `> 🛡️ *Anti-Spam & Anti-Flood ativados!*\n` +
+                `> ⏱️ Comandos: 1 a cada ${_tempoAtivoTxt} por pessoa\n` +
+                `> 🌊 Anti-Flood: *Ativo junto* _(links, vídeos, figurinhas, mídias e mensagens → ADV 3/3 = ban)_\n` +
+                `> 🔇 Aviso repetitivo limitado a *1x a cada 5 min* _(reação ⚠️ nas demais)_ · ADMs/dono isentos\n` +
+                `> 💡 Personalizar tempo: \`${prefix}antispam 5s\` · \`${prefix}antispam 15s\` · \`${prefix}antispam 1m\` · \`${prefix}infospam\``
+              : `> 🔓 *Anti-Spam & Anti-Flood desativados*`;
 
             await conn.sendMessage(from, { text: _asTxt }, { quoted: info });
           } catch (e) {
@@ -19563,20 +19608,26 @@ _Remove da lista negra global_
         case "antispaminfo":
         case "infoantispan":
         case "infoantiflood": {
+          const _grpCustomMs = Number(dataGp?.[0]?.antispamCooldownMs) || 0;
+          const _grpAtivo = dataGp?.[0]?.antispam === true;
+          const _cooldownDesc = _grpCustomMs
+            ? `> ⚙️ *Tempo atual do grupo:* *${formatAntiSpamDuration(_grpCustomMs)}* _(personalizado para todos os comandos)_\n`
+            : `> 🎨 *Padrão:* *${ANTISPAM_CFG.cmdCooldownMs / 1000}s* _(menus e play: ${ANTISPAM_CFG.menuCooldownMs / 1000}s)_\n`;
+
           const _infoAsTxt =
-            `🛡️ *Guia — Anti-Spam & Anti-Flood*\n\n` +
+            `🛡️ *Guia — Anti-Spam & Anti-Flood*\n` +
+            `> Status neste grupo: *${_grpAtivo ? "✅ Ativo" : "❌ Desativado"}*\n\n` +
             `*Cooldown de comandos por membro:*\n` +
-            `> 📋 *Menus:* 1 a cada *${ANTISPAM_CFG.menuCooldownMs / 1000}s* _(evita poluição)_\n` +
-            `> 🎵 *Play / Downloads:* 1 a cada *${ANTISPAM_CFG.playCooldownMs / 1000}s*\n` +
-            `> 🎨 *Figurinhas e básicos:* 1 a cada *${ANTISPAM_CFG.cmdCooldownMs / 1000}s*\n\n` +
-            `*Detecção de Flood (apaga rajada + aplica ADV):*\n` +
+            _cooldownDesc +
+            `> 🔧 *Personalizar tempo (ADMs):* \`${prefix}antispam 5s\` · \`${prefix}antispam 15s\` · \`${prefix}antispam 1m\` · \`${prefix}antispam padrao\`\n\n` +
+            `*Anti-Flood integrado (ativa junto com o Anti-Spam):*\n` +
             `> 🔗 *Links:* ${ANTISPAM_CFG.linkLimit} em ${ANTISPAM_CFG.linkWindowMs / 1000}s · 🎬 *Vídeos:* ${ANTISPAM_CFG.videoLimit} em ${ANTISPAM_CFG.videoWindowMs / 1000}s\n` +
             `> 🎭 *Figurinhas:* ${ANTISPAM_CFG.stickerLimit} em ${ANTISPAM_CFG.stickerWindowMs / 1000}s · 🖼️ *Mídias:* ${ANTISPAM_CFG.mediaLimit} em ${ANTISPAM_CFG.mediaWindowMs / 1000}s\n` +
             `> 💬 *Mensagens:* ${ANTISPAM_CFG.msgLimit} em ${ANTISPAM_CFG.msgWindowMs / 1000}s _(${ANTISPAM_CFG.repeatLimit} repetidas / ${ANTISPAM_CFG.mixedLimit} mistas)_\n` +
-            `> 🔇 *Anti-flood do bot:* aviso de comando enviado *1x a cada ${Math.round(ANTISPAM_CFG.cmdNoticeCooldownMs / 60000)} min* por membro _(nas tentativas extras apenas reage com ⚠️)_\n\n` +
+            `> 🔇 *Anti-poluição:* aviso de comando enviado *1x a cada ${Math.round(ANTISPAM_CFG.cmdNoticeCooldownMs / 60000)} min* por membro _(nas tentativas extras apenas reage com ⚠️)_\n\n` +
             `*Punições (\`${prefix}perfil\` / \`${prefix}advertidos\`):*\n` +
             `• 1ª vez: *1/3 ADV* · 2ª vez: *2/3 ADV* · 3ª vez: *BAN automático*\n\n` +
-            `> ✅ ADMs e dono são isentos · Ativar: \`${prefix}antispam\``;
+            `> ✅ ADMs e dono são isentos · Ativar/desativar: \`${prefix}antispam\``;
 
           reply(_infoAsTxt);
           break;
