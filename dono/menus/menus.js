@@ -163,6 +163,8 @@ const adms = (prefix, sender) => {
 │ 么 ${prefix}atividades
 │ 么 ${prefix}x9
 │ 么 ${prefix}antispam "tempo"
+│ 么 ${prefix}antivarzea
+│ 么 ${prefix}infoantivarzea
 │ 么 ${prefix}antistatus
 │ 么 ${prefix}duelo
 ╰──────────╯
@@ -219,7 +221,6 @@ const menudono = (prefix, sender) => {
 │ 么 ${prefix}divulgarflood [1-100] "texto"
 │ 么 ${prefix}cancelardivulgar
 │ 么 ${prefix}statusdivulgar
-│ 么 ${prefix}novidadesgrupos
 │ 么 ${prefix}visualizarmsg
 │ 么 ${prefix}entrar "link"
 │ 么 ${prefix}recusarconvite

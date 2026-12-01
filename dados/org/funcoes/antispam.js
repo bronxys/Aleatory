@@ -237,6 +237,9 @@ const MENU_COMMANDS = new Set([
   "infospam",
   "infoantispan",
   "infoantiflood",
+  "infoantivarzea",
+  "infovarzea",
+  "antivarzeainfo",
   "novidades",
 ]);
 

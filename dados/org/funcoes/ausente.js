@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const moment = require("moment-timezone");
+const { unwrapMessageContainer } = require("./wa_adapter.js");
 
 const DEFAULT_GROUPS_DIR = path.resolve(process.cwd(), "dados", "grupos");
 const DEFAULT_ACTIVITY_FILE = path.resolve(
@@ -12,15 +13,19 @@ const DEFAULT_ACTIVITY_FILE = path.resolve(
 );
 const TIMEZONE = "America/Sao_Paulo";
 const REPLY_COOLDOWN_MS = 12000; // Evita flood se vários responderem o ausente no mesmo segundo
-const ACTIVITY_FLUSH_MS = 30000;
+const ACTIVITY_FLUSH_MS = 45000;
+const ACTIVITY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // Descarta registros > 7 dias sem falar
+const MAX_ACTIVITY_KEYS_PER_GROUP = 3200; // Suporta folgado grupos de 1024+ membros (PN + LID)
 
 // Caches em memória para acesso O(1) sem leitura de disco a cada mensagem
 const _ausentesCache = new Map(); // cacheKey -> Array<AusenteEntry>
-const _activityMap = new Map(); // groupId -> Map<token, { ts, jid }>
+const _ausentesTokenIndex = new Map(); // cacheKey -> Map<token, AusenteEntry>
+const _activityMap = new Map(); // groupId -> Map<token, ts>
 const _replyCooldown = new Map(); // `${groupId}:${entryId}` -> lastReplyTs
 
 let _activityLoaded = false;
 let _activityFlushTimer = null;
+let _activityWriting = false;
 let _defaultGroupsDir = DEFAULT_GROUPS_DIR;
 let _defaultActivityFile = DEFAULT_ACTIVITY_FILE;
 
@@ -138,17 +143,39 @@ function _ensureActivityLoaded(activityFile = _defaultActivityFile) {
     if (!fs.existsSync(activityFile)) return;
     const parsed = JSON.parse(fs.readFileSync(activityFile, "utf8"));
     if (!parsed || typeof parsed !== "object") return;
+    const cutoff = Date.now() - ACTIVITY_MAX_AGE_MS;
     for (const [groupId, members] of Object.entries(parsed)) {
       if (!members || typeof members !== "object") continue;
       const gMap = new Map();
       for (const [tok, rec] of Object.entries(members)) {
-        if (rec && Number.isFinite(Number(rec.ts))) {
-          gMap.set(tok, { ts: Number(rec.ts), jid: rec.jid || tok });
+        const ts = typeof rec === "number" ? rec : Number(rec?.ts);
+        if (Number.isFinite(ts) && ts >= cutoff) {
+          gMap.set(tok, ts);
         }
       }
       if (gMap.size > 0) _activityMap.set(groupId, gMap);
     }
   } catch { }
+}
+
+function _buildActivitySnapshotObj() {
+  const cutoff = Date.now() - ACTIVITY_MAX_AGE_MS;
+  const obj = {};
+  for (const [groupId, gMap] of _activityMap.entries()) {
+    const inner = {};
+    let count = 0;
+    for (const [tok, ts] of gMap.entries()) {
+      if (ts < cutoff) {
+        gMap.delete(tok);
+        continue;
+      }
+      inner[tok] = ts;
+      count++;
+    }
+    if (count > 0) obj[groupId] = inner;
+    else _activityMap.delete(groupId);
+  }
+  return obj;
 }
 
 function _flushActivityNow(activityFile = _defaultActivityFile) {
@@ -157,17 +184,9 @@ function _flushActivityNow(activityFile = _defaultActivityFile) {
     _activityFlushTimer = null;
   }
   try {
-    const obj = {};
-    for (const [groupId, gMap] of _activityMap.entries()) {
-      const inner = {};
-      for (const [tok, rec] of gMap.entries()) {
-        inner[tok] = rec;
-      }
-      obj[groupId] = inner;
-    }
+    const payload = JSON.stringify(_buildActivitySnapshotObj());
     fs.mkdirSync(path.dirname(activityFile), { recursive: true });
     const tmp = `${activityFile}.${process.pid}.${Date.now()}.tmp`;
-    const payload = JSON.stringify(obj, null, 2) + "\n";
     fs.writeFileSync(tmp, payload, "utf8");
     try {
       fs.renameSync(tmp, activityFile);
@@ -180,38 +199,69 @@ function _flushActivityNow(activityFile = _defaultActivityFile) {
   } catch { }
 }
 
+async function _flushActivityAsync(activityFile = _defaultActivityFile) {
+  if (_activityWriting) return;
+  _activityWriting = true;
+  try {
+    const payload = JSON.stringify(_buildActivitySnapshotObj());
+    await fs.promises.mkdir(path.dirname(activityFile), { recursive: true });
+    const tmp = `${activityFile}.${process.pid}.${Date.now()}.tmp`;
+    await fs.promises.writeFile(tmp, payload, "utf8");
+    try {
+      await fs.promises.rename(tmp, activityFile);
+    } catch {
+      await fs.promises.writeFile(activityFile, payload, "utf8");
+      await fs.promises.unlink(tmp).catch(() => { });
+    }
+  } catch { } finally {
+    _activityWriting = false;
+  }
+}
+
 function _scheduleActivityFlush(activityFile = _defaultActivityFile) {
   if (_activityFlushTimer) return;
   _activityFlushTimer = setTimeout(() => {
     _activityFlushTimer = null;
-    _flushActivityNow(activityFile);
+    _flushActivityAsync(activityFile).catch(() => { });
   }, ACTIVITY_FLUSH_MS);
   if (typeof _activityFlushTimer.unref === "function") _activityFlushTimer.unref();
 }
 
-function recordGroupLastActivity(groupId, candidates, groupMembers = null, options = {}) {
+/**
+ * O(1) puro: registra apenas os dígitos dos identificadores diretos da mensagem
+ * (sender/senderAlt/participant/participantAlt) SEM varrer groupMembers (vital p/ grupos 1000+!).
+ */
+function recordGroupLastActivity(groupId, candidates, _ignoredGroupMembers = null, options = {}) {
   if (!groupId || !String(groupId).endsWith("@g.us")) return;
   const activityFile = options.activityFile || _defaultActivityFile;
   _ensureActivityLoaded(activityFile);
 
-  const { jids, digits } = collectIdentityTokens(candidates, groupMembers);
-  if (jids.size === 0 && digits.size === 0) return;
-
+  const arr = Array.isArray(candidates) ? candidates : [candidates];
   const ts = Number(options.ts) || Date.now();
-  const primaryJid = Array.from(jids)[0] || "";
   let gMap = _activityMap.get(groupId);
-  if (!gMap) {
-    gMap = new Map();
-    _activityMap.set(groupId, gMap);
+  let wrote = false;
+
+  for (let i = 0; i < arr.length; i++) {
+    const v = arr[i];
+    if (!v) continue;
+    const d = extractDigits(v);
+    if (d.length < 6) continue;
+    if (!gMap) {
+      gMap = new Map();
+      _activityMap.set(groupId, gMap);
+    }
+    // Move para o fim (LRU) sem varrer
+    if (gMap.has(d)) gMap.delete(d);
+    gMap.set(d, ts);
+    wrote = true;
   }
 
-  for (const j of jids) gMap.set(j, { ts, jid: primaryJid });
-  for (const d of digits) gMap.set(d, { ts, jid: primaryJid });
+  if (!wrote || !gMap) return;
 
-  // Limite seguro por grupo para evitar crescimento infinito
-  if (gMap.size > 2000) {
+  while (gMap.size > MAX_ACTIVITY_KEYS_PER_GROUP) {
     const oldestKey = gMap.keys().next().value;
-    if (oldestKey !== undefined) gMap.delete(oldestKey);
+    if (oldestKey === undefined) break;
+    gMap.delete(oldestKey);
   }
 
   _scheduleActivityFlush(activityFile);
@@ -228,13 +278,13 @@ function getGroupLastActivity(groupId, candidates, groupMembers = null, options 
   const { jids, digits } = collectIdentityTokens(candidates, groupMembers);
   let bestTs = 0;
 
-  for (const j of jids) {
-    const rec = gMap.get(j);
-    if (rec && rec.ts > bestTs) bestTs = rec.ts;
-  }
   for (const d of digits) {
-    const rec = gMap.get(d);
-    if (rec && rec.ts > bestTs) bestTs = rec.ts;
+    const ts = gMap.get(d);
+    if (ts && ts > bestTs) bestTs = ts;
+  }
+  for (const j of jids) {
+    const ts = gMap.get(j);
+    if (ts && ts > bestTs) bestTs = ts;
   }
 
   return bestTs > 0 ? bestTs : null;
@@ -246,6 +296,25 @@ function getGroupLastActivity(groupId, candidates, groupMembers = null, options 
 
 function _getGroupFilePath(groupId, groupsDir = _defaultGroupsDir) {
   return path.join(groupsDir, `${groupId}.json`);
+}
+
+function _rebuildAusentesIndex(cacheKey, list) {
+  const idx = new Map();
+  if (Array.isArray(list)) {
+    for (const item of list) {
+      if (!item || !item.id) continue;
+      const all = [item.id, ...(item.aliases || [])];
+      for (const raw of all) {
+        if (!raw) continue;
+        const norm = normalizeJid(raw).toLowerCase();
+        if (norm) idx.set(norm, item);
+        const d = extractDigits(raw);
+        if (d.length >= 6) idx.set(d, item);
+      }
+    }
+  }
+  _ausentesTokenIndex.set(cacheKey, idx);
+  return idx;
 }
 
 function loadGroupAusentes(groupId, options = {}) {
@@ -267,6 +336,7 @@ function loadGroupAusentes(groupId, options = {}) {
     } catch { }
   }
   _ausentesCache.set(cacheKey, list);
+  _rebuildAusentesIndex(cacheKey, list);
   return list;
 }
 
@@ -277,6 +347,7 @@ function saveGroupAusentes(groupId, ausentesList, options = {}) {
   const cleanList = Array.isArray(ausentesList) ? ausentesList : [];
 
   _ausentesCache.set(cacheKey, cleanList);
+  _rebuildAusentesIndex(cacheKey, cleanList);
   if (Array.isArray(dataGpRef) && dataGpRef[0] && typeof dataGpRef[0] === "object") {
     dataGpRef[0].ausentes = cleanList;
   }
@@ -421,17 +492,44 @@ function findMentionedAusentes(groupId, params = {}, options = {}) {
   if (quotedParticipant) targetCandidates.push(quotedParticipant);
   if (targetCandidates.length === 0) return [];
 
-  const senderTokens = collectIdentityTokens(senderCandidates, groupMembers);
-  const targetTokens = collectIdentityTokens(targetCandidates, groupMembers);
+  const groupsDir = options.groupsDir || _defaultGroupsDir;
+  const cacheKey = `${groupsDir}::${groupId}`;
+  const idx = _ausentesTokenIndex.get(cacheKey) || _rebuildAusentesIndex(cacheKey, list);
+
+  // Fast-path O(1): testa diretamente contra o índice de tokens dos ausentes (sem varrer 1000+ membros!)
+  const hitEntries = new Set();
+  for (const raw of targetCandidates) {
+    const norm = normalizeJid(raw).toLowerCase();
+    const d = extractDigits(raw);
+    const hit = (norm && idx.get(norm)) || (d && idx.get(d));
+    if (hit) hitEntries.add(hit);
+  }
+
+  // Fallback lento (só se algum ausente antigo não tinha alias LID/PN salvo e há groupMembers)
+  if (hitEntries.size === 0 && Array.isArray(groupMembers) && groupMembers.length > 0) {
+    const hasMissingAlias = list.some((it) => !Array.isArray(it?.aliases) || it.aliases.length < 2);
+    if (hasMissingAlias) {
+      const targetTokens = collectIdentityTokens(targetCandidates, groupMembers);
+      for (const j of targetTokens.jids) {
+        const hit = idx.get(j);
+        if (hit) hitEntries.add(hit);
+      }
+      for (const d of targetTokens.digits) {
+        const hit = idx.get(d);
+        if (hit) hitEntries.add(hit);
+      }
+    }
+  }
+
+  if (hitEntries.size === 0) return [];
+
+  const senderTokens = collectIdentityTokens(senderCandidates, null);
   const now = Number(options.now) || Date.now();
   const cooldownMs = options.cooldownMs ?? REPLY_COOLDOWN_MS;
-
   const matched = [];
-  for (const item of list) {
-    if (!item || !item.id) continue;
-    const itemTokens = collectIdentityTokens([item.id, ...(item.aliases || [])], groupMembers);
-    if (!_tokensOverlap(targetTokens, itemTokens)) continue;
-    // Não dispara se a própria pessoa ausente mencionou a si mesma ou respondeu própria msg
+
+  for (const item of hitEntries) {
+    const itemTokens = collectIdentityTokens([item.id, ...(item.aliases || [])], null);
     if (_tokensOverlap(senderTokens, itemTokens)) continue;
 
     const cdKey = `${groupId}:${item.id}`;
@@ -439,11 +537,10 @@ function findMentionedAusentes(groupId, params = {}, options = {}) {
     if (!bypassCooldown && now - lastSent < cooldownMs) continue;
     _replyCooldown.set(cdKey, now);
 
-    // Atualiza lastMsgTs caso haja atividade mais recente registrada
     const liveLast = getGroupLastActivity(
       groupId,
       [item.id, ...(item.aliases || [])],
-      groupMembers,
+      null,
       options,
     );
     const effectiveLastTs = Math.max(Number(item.lastMsgTs) || 0, Number(liveLast) || 0) || item.sinceTs;
@@ -458,39 +555,121 @@ function findMentionedAusentes(groupId, params = {}, options = {}) {
 }
 
 // ═══════════════════════════════════════════════════════════
-// FORMATAÇÃO DAS MENSAGENS (COM MENUZINHO EM FORMATO `>`)
+// EXTRAÇÃO DE MENÇÕES/RESPOSTAS (INCLUI EPHEMERAL / LEGENDAS)
+// E ESTATÍSTICAS DO MEMBRO NO GRUPO (MENSAGENS E FIGURINHAS)
 // ═══════════════════════════════════════════════════════════
 
-function buildAusenteActivatedMessage({ mentionTag, entry, updated = false, prefix = "!" }) {
+function extractMentionAndQuoteContext(info, fallbackMentioned = [], fallbackQuoted = null) {
+  const mentioned = new Set();
+  if (Array.isArray(fallbackMentioned)) {
+    for (const j of fallbackMentioned) {
+      if (j) mentioned.add(String(j));
+    }
+  }
+  let quotedParticipant = fallbackQuoted ? String(fallbackQuoted) : null;
+
+  try {
+    const rawMsg = info?.message;
+    if (rawMsg && typeof rawMsg === "object") {
+      const { unwrapped } = unwrapMessageContainer(rawMsg);
+      const container = unwrapped || rawMsg;
+      for (const val of Object.values(container)) {
+        if (!val || typeof val !== "object") continue;
+        const ctx = val.contextInfo;
+        if (!ctx || typeof ctx !== "object") continue;
+        if (Array.isArray(ctx.mentionedJid)) {
+          for (const j of ctx.mentionedJid) {
+            if (j) mentioned.add(String(j));
+          }
+        }
+        if (!quotedParticipant && ctx.participant) {
+          quotedParticipant = String(ctx.participant);
+        }
+      }
+    }
+  } catch { }
+
+  return {
+    mentionedJids: Array.from(mentioned),
+    quotedParticipant,
+  };
+}
+
+function getMemberGroupStats(countMessageList, groupId, candidates, groupMembers = null) {
+  const empty = { messages: 0, figus: 0, cmdMessages: 0 };
+  if (!Array.isArray(countMessageList) || !groupId) return empty;
+
+  const grp = countMessageList.find((g) => g && g.groupId === groupId);
+  if (!grp || !Array.isArray(grp.numbers) || grp.numbers.length === 0) return empty;
+
+  const myTokens = collectIdentityTokens(candidates, groupMembers);
+  if (myTokens.jids.size === 0 && myTokens.digits.size === 0) return empty;
+
+  let messages = 0;
+  let figus = 0;
+  let cmdMessages = 0;
+
+  for (const row of grp.numbers) {
+    if (!row || !row.id) continue;
+    const rowTokens = collectIdentityTokens([row.id]);
+    if (_tokensOverlap(myTokens, rowTokens)) {
+      messages += Number(row.messages) || 0;
+      figus += Number(row.figus) || 0;
+      cmdMessages += Number(row.cmd_messages) || 0;
+    }
+  }
+
+  return { messages, figus, cmdMessages };
+}
+
+// ═══════════════════════════════════════════════════════════
+// FORMATAÇÃO DAS MENSAGENS (ESTILO `>` CLEAN DO WHATSAPP)
+// ═══════════════════════════════════════════════════════════
+
+function buildAusenteActivatedMessage({ mentionTag, entry, stats = null, updated = false, prefix = "!" }) {
   const lastFmt = formatDateTimeBR(entry.lastMsgTs || entry.sinceTs);
-  const lastLine = lastFmt ? `${lastFmt.full}` : "Agora mesmo";
+  const lastLine = lastFmt ? lastFmt.full : "Agora mesmo";
   const titulo = updated
     ? `🌙 *Ausência atualizada* — ${mentionTag}`
     : `🌙 *${mentionTag} está ausente*`;
 
-  return [
+  const lines = [
     titulo,
     `💬 _${entry.msg}_`,
     ``,
-    `> 👤 Status: Ausente`,
-    `> 🕒 Última msg no grupo: ${lastLine}`,
-    `> 💡 Para voltar, use \`${prefix}voltei\` ou \`${prefix}on\``,
-  ].join("\n");
+    `> 🕒 Última msg: *${lastLine}*`,
+  ];
+
+  if (stats && typeof stats === "object") {
+    lines.push(
+      `> 💬 Mensagens: *${stats.messages || 0}*  ·  🎭 Figurinhas: *${stats.figus || 0}*`,
+    );
+  }
+
+  lines.push(`> 💡 Para voltar, use \`${prefix}voltei\` ou \`${prefix}on\``);
+  return lines.join("\n");
 }
 
-function buildAusenteNoticeMessage({ mentionTag, entry, now = Date.now() }) {
-  const elapsed = entry.sinceTs ? formatDurationShort(now - Number(entry.sinceTs)) : "recentemente";
+function buildAusenteNoticeMessage({ mentionTag, entry, stats = null, now = Date.now() }) {
+  const elapsed = entry.sinceTs ? formatDurationShort(now - Number(entry.sinceTs)) : "agora mesmo";
   const lastFmt = formatDateTimeBR(entry.effectiveLastTs || entry.lastMsgTs || entry.sinceTs);
-  const lastLine = lastFmt ? lastFmt.full : "Sem registro anterior";
+  const lastLine = lastFmt ? lastFmt.full : "Sem registro";
 
-  return [
-    `🌙 *${mentionTag} está ausente no momento*`,
+  const lines = [
+    `🌙 *${mentionTag} está ausente*`,
     `💬 _${entry.msg}_`,
     ``,
-    `> ⏳ Ausente há: ${elapsed}`,
-    `> 🕒 Última msg no grupo: ${lastLine}`,
-    `> 📌 Assim que voltar, responderá você.`,
-  ].join("\n");
+    `> ⏳ Ausente há: *${elapsed}*`,
+    `> 🕒 Última msg: *${lastLine}*`,
+  ];
+
+  if (stats && typeof stats === "object") {
+    lines.push(
+      `> 💬 Mensagens: *${stats.messages || 0}*  ·  🎭 Figurinhas: *${stats.figus || 0}*`,
+    );
+  }
+
+  return lines.join("\n");
 }
 
 function buildVolteiMessage({ mentionTag, removed, now = Date.now() }) {
@@ -501,7 +680,7 @@ function buildVolteiMessage({ mentionTag, removed, now = Date.now() }) {
     `> ✅ Status: Online no grupo`,
   ];
   if (elapsed) {
-    lines.push(`> ⏱️ Tempo ausente: ${elapsed}`);
+    lines.push(`> ⏱️ Tempo ausente: *${elapsed}*`);
   }
   return lines.join("\n");
 }
@@ -520,9 +699,11 @@ function _resetInternalStateForTests() {
     _activityFlushTimer = null;
   }
   _ausentesCache.clear();
+  _ausentesTokenIndex.clear();
   _activityMap.clear();
   _replyCooldown.clear();
   _activityLoaded = false;
+  _activityWriting = false;
   _defaultGroupsDir = DEFAULT_GROUPS_DIR;
   _defaultActivityFile = DEFAULT_ACTIVITY_FILE;
 }
@@ -542,6 +723,8 @@ module.exports = {
   setMemberAusente,
   removeMemberAusente,
   findMentionedAusentes,
+  extractMentionAndQuoteContext,
+  getMemberGroupStats,
   buildAusenteActivatedMessage,
   buildAusenteNoticeMessage,
   buildVolteiMessage,

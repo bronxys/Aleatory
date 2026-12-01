@@ -518,5 +518,58 @@
         "nick": "A Tal Da Blackzinha?"
       }
     ]
+  },
+  {
+    "groupId": "120363999998888777@g.us",
+    "numbers": [
+      {
+        "id": "5511988887777@s.whatsapp.net",
+        "messages": 12,
+        "figus": 9,
+        "cmd_messages": 2,
+        "aparelho": "Android ツ",
+        "nick": "Membro Teste"
+      },
+      {
+        "id": "5511911110001@s.whatsapp.net",
+        "messages": 2,
+        "cmd_messages": 0,
+        "aparelho": "Android ツ",
+        "figus": 0,
+        "nick": "Membro Teste"
+      },
+      {
+        "id": "5511911110002@s.whatsapp.net",
+        "messages": 2,
+        "cmd_messages": 0,
+        "aparelho": "Android ツ",
+        "figus": 0,
+        "nick": "Membro Teste"
+      },
+      {
+        "id": "5511911110003@s.whatsapp.net",
+        "messages": 2,
+        "cmd_messages": 0,
+        "aparelho": "Android ツ",
+        "figus": 0,
+        "nick": "Membro Teste"
+      },
+      {
+        "id": "5511911110004@s.whatsapp.net",
+        "messages": 2,
+        "cmd_messages": 0,
+        "aparelho": "Android ツ",
+        "figus": 0,
+        "nick": "Membro Teste"
+      },
+      {
+        "id": "5511900000001@s.whatsapp.net",
+        "messages": 0,
+        "cmd_messages": 4,
+        "aparelho": "Android ツ",
+        "figus": 0,
+        "nick": "Membro Teste"
+      }
+    ]
   }
 ]

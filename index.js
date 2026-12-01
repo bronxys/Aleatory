@@ -74,6 +74,18 @@ const {
   resetAntiSpamState,
 } = require("./dados/org/funcoes/antispam.js");
 const {
+  DEFAULT_ANTIVARZEA_CONFIG: ANTIVARZEA_CFG,
+  MIN_CUSTOM_USERS: ANTIVARZEA_MIN_USERS,
+  MAX_CUSTOM_USERS: ANTIVARZEA_MAX_USERS,
+  isIgnoredForAntiVarzea,
+  parseAntiVarzeaThreshold,
+  evaluateAntiVarzea,
+  executeAntiVarzeaPause,
+  cancelAntiVarzeaReopen,
+  getAntiVarzeaLiveStats,
+  resetAntiVarzeaState,
+} = require("./dados/org/funcoes/antivarzea.js");
+const {
   inspectIncomingIaMessage,
   generateIaTextReply,
   generateRandomMentionQuestion,
@@ -118,6 +130,8 @@ const {
   setMemberAusente,
   removeMemberAusente,
   findMentionedAusentes,
+  extractMentionAndQuoteContext,
+  getMemberGroupStats,
   buildAusenteActivatedMessage,
   buildAusenteNoticeMessage,
   buildVolteiMessage,
@@ -477,12 +491,17 @@ const { TEXTOS_GERAL } = require("./dono/textos.js");
 
 const Api = require("./req.js");
 
+var groupMetadata_RG = [];
 try {
-  var groupMetadata_RG = JSON.parse(
+  const _parsedRg = JSON.parse(
     fs.readFileSync("./dados/global/groups.json"),
   );
+  if (Array.isArray(_parsedRg)) groupMetadata_RG = _parsedRg;
 } catch {
-  fs.writeFileSync("./dados/global/groups.json", JSON.stringify([], null, 2));
+  groupMetadata_RG = [];
+  try {
+    fs.writeFileSync("./dados/global/groups.json", JSON.stringify([], null, 2));
+  } catch { }
 }
 
 var reqapi = new Api("Bronxys30092025");
@@ -954,8 +973,7 @@ function RmvSimbolosLmn(a) {
 }
 
 // ═══════════════════════════════════════════════════════════
-// SISTEMA DE TRANSMISSÃO DE NOVIDADES (BROADCAST SEGURO)
-// Envia para o PV do dono e para todos os grupos com delay anti-spam
+// TEXTO DO COMANDO /NOVIDADES
 // ═══════════════════════════════════════════════════════════
 
 function getNovidadesBroadcastText(customHeader = "", pfx = "!") {
@@ -985,7 +1003,10 @@ function getNovidadesBroadcastText(customHeader = "", pfx = "!") {
     ...item("⏰", "Abrir & Fechar Diário", "Programa horário diário automático todo dia (ex: 05:00 / 00:00).", c("abrirgp") + "  ·  " + c("fechargp") + "  ·  " + c("infoabrirgp")),
     ...item("⏳", "Grupo A/F com Temporizador", "Abre ou fecha na hora ou por tempo (15s, 5m, 12h).", c("grupo a") + "  ·  " + c("grupo f") + "  ·  " + c("infogrupoa") + "  ·  " + c("infogrupof")),
     ...item("🔇", "Silenciamento Reforçado", "Apaga qualquer mídia em sequência e bloqueia comandos do mutado.", c("mute") + "  ·  " + c("desmute")),
-    ...item("🛡️", "Anti-Spam & Anti-Flood Personalizável", "Padrão 12s ou tempo definido pelo ADM (5s, 15s, 1m) com Anti-Flood junto.", c("antispam") + "  ·  " + c("infoantispam")),
+    ...item("🛡️", "Anti-Spam & Anti-Flood Individual", "Padrão 12s ou tempo definido pelo ADM (5s, 15s, 1m) com Anti-Flood individual (ADV 3/3).", c("antispam") + "  ·  " + c("infoantispam")),
+    ...item("🚦", "Anti-Várzea ao Vivo (Separado)", "Sistema independente: detecta vários membros mandando msgs/figurinhas no mesmo segundo (padrão 5+), fecha o grupo com aviso divertido sem marcar todos e reabre em 30s — sem aplicar ADV.", c("antivarzea") + "  ·  " + c("infoantivarzea")),
+    ...item("🤬", "Anti-Palavrão com Advertência", "Quando ativo, apaga mensagens com palavras proibidas e aplica advertência automática (3/3 = ban).", c("antipalavrao") + "  ·  " + c("addpalavra") + "  ·  " + c("listapalavrao")),
+    ...item("🔊", "Figurinhas com Áudio", "Cria figurinhas animadas com som a partir de vídeos, TikTok ou links e toca o áudio no chat.", c("figaudio") + "  ·  " + c("infofigaudio")),
     sep,
     "⚡  *ESTABILIDADE & PROTEÇÃO*",
     sep,
@@ -1001,177 +1022,6 @@ function getNovidadesBroadcastText(customHeader = "", pfx = "!") {
     "📋 Digite " + c("menu") + " para ver os comandos",
     "_Josival & M.Scheyot · bronxyshost.com_",
   ].filter((l) => l !== null).join("\n");
-}
-let _isBroadcastingNovidades = false;
-
-async function broadcastNovidades(sock, options = {}) {
-  const {
-    targetDono = setting.numerodono,
-    replyChat = null,
-    customText = "",
-  } = options;
-
-  if (_isBroadcastingNovidades) {
-    if (replyChat) {
-      await sock.sendMessage(replyChat, {
-        text: "⚠️ *Já existe uma transmissão de novidades em andamento!*\nPor favor, aguarde a conclusão da transmissão atual para evitar sobrecarga no WhatsApp.",
-      });
-    }
-    return { success: false, reason: "already_running" };
-  }
-
-  _isBroadcastingNovidades = true;
-
-  try {
-    // 1. Carregar banner de novidades e áudio de apresentação na memória
-    let bannerBuffer = null;
-    const bannerPath = "./dados/novidades_banner.png";
-    if (fs.existsSync(bannerPath)) {
-      try {
-        bannerBuffer = fs.readFileSync(bannerPath);
-      } catch (e) {
-        console.error("Erro ao ler banner de novidades:", e);
-      }
-    }
-
-    let introAudio = null;
-    try {
-      const { getDuvidaAudio } = require("./dados/org/funcoes/duvida_audio.js");
-      introAudio = await getDuvidaAudio();
-    } catch (e) {
-      console.error("Erro ao carregar áudio de apresentação:", e?.message || e);
-    }
-
-    const captionMsg = getNovidadesBroadcastText(customText, setting.prefix || "!");
-
-    // 2. Buscar grupos participantes
-    let allGroups = {};
-    try {
-      allGroups = await sock.groupFetchAllParticipating();
-    } catch (e) {
-      console.error("Erro ao buscar grupos:", e);
-    }
-
-    const groupList = Object.values(allGroups || {});
-    const cleanDonoNum = String(targetDono).replace(/\D/g, "");
-    const donoJid = cleanDonoNum ? `${cleanDonoNum}@s.whatsapp.net` : null;
-
-    if (replyChat) {
-      await sock.sendMessage(replyChat, {
-        text: `🚀 *Iniciando Transmissão de Novidades v9.0!*\n\n` +
-          `👥 *Grupos identificados:* ${groupList.length}\n` +
-          `👤 *PV do Dono:* ${cleanDonoNum || "Não configurado"}\n` +
-          `🎙️ *Áudio de apresentação:* ${introAudio ? "Incluído ✅" : "Indisponível ⚠️"}\n` +
-          `🛡️ *Modo seguro anti-spam:* delay inteligente entre envios para total segurança da sua conta.\n\n` +
-          `_Aguarde... Você receberá o relatório final assim que concluir!_`,
-      });
-    }
-
-    // 3. Enviar no privado do dono primeiro
-    let donoSent = false;
-    if (donoJid) {
-      try {
-        if (bannerBuffer) {
-          await sock.sendMessage(donoJid, {
-            image: bannerBuffer,
-            caption: captionMsg,
-          });
-        } else {
-          await sock.sendMessage(donoJid, { text: captionMsg });
-        }
-        if (introAudio) {
-          await sleep(800);
-          await sock.sendMessage(donoJid, {
-            audio: introAudio.buffer,
-            mimetype: introAudio.mimetype,
-            ptt: true,
-          }).catch(() => { });
-        }
-        donoSent = true;
-      } catch (errDono) {
-        console.error("Erro ao enviar novidades no PV do dono:", errDono?.message || errDono);
-      }
-    }
-
-    // 4. Enviar em todos os grupos com delay anti-spam
-    let successCount = 0;
-    let audioCount = 0;
-    let failCount = 0;
-
-    for (let i = 0; i < groupList.length; i++) {
-      const gp = groupList[i];
-      const gpJid = gp.id;
-      let sentThisGroup = false;
-
-      try {
-        if (bannerBuffer) {
-          await sock.sendMessage(gpJid, {
-            image: bannerBuffer,
-            caption: captionMsg,
-          });
-        } else {
-          await sock.sendMessage(gpJid, { text: captionMsg });
-        }
-        successCount++;
-        sentThisGroup = true;
-      } catch (errGp) {
-        try {
-          await sock.sendMessage(gpJid, { text: captionMsg });
-          successCount++;
-          sentThisGroup = true;
-        } catch {
-          failCount++;
-        }
-      }
-
-      if (sentThisGroup && introAudio) {
-        try {
-          await sleep(800);
-          await sock.sendMessage(gpJid, {
-            audio: introAudio.buffer,
-            mimetype: introAudio.mimetype,
-            ptt: true,
-          });
-          audioCount++;
-        } catch (errAud) {
-          console.error(`Erro ao enviar áudio de apresentação no grupo ${gpJid}:`, errAud?.message || errAud);
-        }
-      }
-
-      // Intervalo seguro de 2.2s a 3.0s com jitter para evitar bloqueio por flood
-      if (i < groupList.length - 1) {
-        await sleep(2200 + Math.floor(Math.random() * 800));
-      }
-    }
-
-    // 5. Relatório final ao solicitante
-    const reportMsg =
-      `┏━━━━━━━━━━━━━━━━━━━━━┓\n` +
-      `┃  🎄 *TRANSMISSÃO CONCLUÍDA!* 🎅\n` +
-      `┗━━━━━━━━━━━━━━━━━━━━━┛\n\n` +
-      `📊 *Relatório de Envio (Novidades 9.0 — Natal):*\n` +
-      `✅ *Grupos entregues com sucesso:* ${successCount}\n` +
-      `🎙️ *Áudios entregues:* ${audioCount}\n` +
-      `⚠️ *Falhas / Grupos bloqueados:* ${failCount}\n` +
-      `👥 *Total de grupos processados:* ${groupList.length}\n` +
-      `📱 *Enviado no PV do Dono:* ${donoSent ? "Sim ✅" : "Falhou ou não configurado ⚠️"}\n\n` +
-      `⚡ _Todos os grupos e o dono foram atualizados com sucesso e sem spam!_`;
-
-    if (replyChat) {
-      await sock.sendMessage(replyChat, { text: reportMsg });
-    }
-
-    return {
-      success: true,
-      successCount,
-      audioCount,
-      failCount,
-      totalGroups: groupList.length,
-      donoSent,
-    };
-  } finally {
-    _isBroadcastingNovidades = false;
-  }
 }
 
 const FormData = require("form-data");
@@ -2922,9 +2772,59 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
       }
 
       // ═══════════════════════════════════════════════════════
-      // ═══════ SISTEMA ANTI-SPAM RÍGIDO (RODA ANTES DE AUTOFIGU / AUTOBAIXAR / COMANDOS) ═══════
-      // - Limite estrito: 1 comando a cada 5s por membro (bloqueia excesso sem spam do bot)
-      // - Flood de figurinhas, vídeos, links, mídias, textos, repetidas ou misto -> apaga c/ espaçamento + ADV (3/3 = BAN)
+      // ═══════ SISTEMA ANTI-VÁRZEA AO VIVO (INDEPENDENTE DO ANTI-FLOOD/ADV) ═══════
+      // - Coleta ao vivo mensagens por segundo vindas de MEMBROS DIFERENTES (padrão 5+ no mesmo segundo)
+      // - NÃO aplica advertência (ADV) e NÃO bane ninguém: fecha 30s com aviso divertido (sem marcar todos) e reabre só
+      if (
+        isGroup &&
+        !info.key.fromMe &&
+        !SoDono &&
+        !isGroupAdmins &&
+        isBotGroupAdmins &&
+        dataGp?.[0]?.antivarzea === true &&
+        !isIgnoredForAntiVarzea(info.message)
+      ) {
+        try {
+          const _avIsSticker =
+            type == "stickerMessage" || isStickerMessage(info.message);
+          const _avUserKey = extractNumber(sender) || sender;
+          const _avEval = evaluateAntiVarzea({
+            groupId: from,
+            userKey: _avUserKey,
+            isSticker: _avIsSticker,
+            messageObj: info.message,
+            customMinUsers: dataGp?.[0]?.antivarzeaMinUsers || null,
+          });
+
+          if (_avEval.action === "group_pause") {
+            await executeAntiVarzeaPause({
+              groupId: from,
+              pauseToken: _avEval.pauseToken,
+              pauseMs: _avEval.pauseMs,
+              cooldownMs: _avEval.cooldownMs,
+              reopenRetryMs: _avEval.reopenRetryMs,
+              pauseText: _avEval.pauseText,
+              reopenText: _avEval.reopenText,
+              getConn: () => global.conn || conn,
+              onError: (stage, err) => {
+                console.error(`[ANTIVARZEA:${stage}]`, err?.message || err);
+              },
+            });
+            return;
+          }
+          if (_avEval.action === "group_paused") {
+            return;
+          }
+        } catch (errAv) {
+          console.error("[ANTIVARZEA] Erro:", errAv?.message || errAv);
+        }
+      }
+      // ═══════════════ FIM ANTI-VÁRZEA ═══════════════
+
+      // ═══════════════════════════════════════════════════════
+      // ═══════ SISTEMA ANTI-SPAM & ANTI-FLOOD INDIVIDUAL (SEPARADO DO ANTI-VÁRZEA) ═══════
+      // - Cooldown de comandos por membro (padrão 12s ou tempo customizado pelo ADM)
+      // - Anti-Flood individual: rajada de 1 membro (figurinhas, vídeos, links, mídias, textos) -> ADV (3/3 = BAN)
       if (
         isGroup &&
         !info.key.fromMe &&
@@ -3141,12 +3041,17 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
             recordGroupLastActivity(from, _senderCandidates, groupMembers);
           }
 
-          // Detecta se alguém mencionou ou respondeu um membro ausente (ignora marcação em massa > 5)
-          const _ausMentions = Array.isArray(menc_jid2) ? menc_jid2 : [];
-          const _ausQuoted =
+          // Detecta se alguém mencionou ou respondeu um membro ausente (suporta ephemeral/legendas, ignora marcação em massa > 5)
+          const {
+            mentionedJids: _ausMentions,
+            quotedParticipant: _ausQuoted,
+          } = extractMentionAndQuoteContext(
+            info,
+            Array.isArray(menc_jid2) ? menc_jid2 : [],
             menc_prt ||
-            info.message?.extendedTextMessage?.contextInfo?.participant ||
-            null;
+              info.message?.extendedTextMessage?.contextInfo?.participant ||
+              null,
+          );
           const _isMassTag = _ausMentions.length > 5;
 
           if (!_isMassTag && (_ausMentions.length > 0 || _ausQuoted)) {
@@ -3172,10 +3077,17 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
                   groupMembers,
                   _extraPn,
                 );
+                const _ausStats = getMemberGroupStats(
+                  countMessage,
+                  from,
+                  [_ausEntry.id, ...(_ausEntry.aliases || [])],
+                  groupMembers,
+                );
                 _blocks.push(
                   buildAusenteNoticeMessage({
                     mentionTag: _ausM.tag,
                     entry: _ausEntry,
+                    stats: _ausStats,
                   }),
                 );
                 if (_ausM.mentionJid) _mentionJids.push(_ausM.mentionJid);
@@ -6920,11 +6832,9 @@ Aqui é jogo rápido:
 
         case "infonovidades": {
           reply(
-            `ℹ️ *INFO · NOVIDADES v9.0*\n\n` +
-            `Mostra o banner e o resumo completo das novidades da versão 9.0.\n\n` +
-            `📌 *Comandos:*\n` +
-            `> \`${prefix}novidades\` — Exibe no chat atual\n` +
-            `> \`${prefix}bcnovidades\` — Dispara banner + áudio em todos os grupos (Dono)`
+            `ℹ️ *INFO · NOVIDADES*\n\n` +
+            `Mostra o resumo das atualizações e melhorias recentes do bot.\n\n` +
+            `> Comando: \`${prefix}novidades\``
           );
           break;
         }
@@ -7352,6 +7262,7 @@ Aqui é jogo rápido:
 
           if (_gpSub === "a" || _gpSub === "abrir") {
             if (!_gpTempo) {
+              cancelAntiVarzeaReopen(from);
               reply(
                 TEXTOS_GERAL?.MENSAGEM_GRUPO_ABRIU
                   ? TEXTOS_GERAL?.MENSAGEM_GRUPO_ABRIU
@@ -13278,43 +13189,55 @@ Dono Oficial do bot: ${numerodono_ofc}
         case "afk": {
           if (!isGroup) return reply(Res_SoGrupo);
 
-          const _ausMotivo = q ? q.trim() : "";
-          const _ausRes = setMemberAusente(
-            from,
-            {
-              sender,
-              senderAlt,
-              participant: info.key?.participant,
-              participantAlt: info.key?.participantAlt,
-              pushName,
-              reason: _ausMotivo,
+          try {
+            const _ausMotivo = q ? q.trim() : "";
+            const _ausRes = setMemberAusente(
+              from,
+              {
+                sender,
+                senderAlt,
+                participant: info.key?.participant,
+                participantAlt: info.key?.participantAlt,
+                pushName: pushname || info?.pushName || "",
+                reason: _ausMotivo,
+                groupMembers,
+              },
+              { dataGpRef: dataGp },
+            );
+
+            if (!_ausRes.ok) {
+              return reply(`❌ Não foi possível registrar sua ausência. Tente novamente.`);
+            }
+
+            const _ausExtraPn =
+              senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null;
+            const _ausM = resolveMentionForMember(sender, groupMembers, _ausExtraPn);
+            const _ausStats = getMemberGroupStats(
+              countMessage,
+              from,
+              [sender, senderAlt, info.key?.participant, info.key?.participantAlt],
               groupMembers,
-            },
-            { dataGpRef: dataGp },
-          );
+            );
+            const _ausTxt = buildAusenteActivatedMessage({
+              mentionTag: _ausM.tag,
+              entry: _ausRes.entry,
+              stats: _ausStats,
+              updated: _ausRes.updated,
+              prefix,
+            });
 
-          if (!_ausRes.ok) {
-            return reply(`❌ Não foi possível registrar sua ausência. Tente novamente.`);
+            await conn.sendMessage(
+              from,
+              {
+                text: _ausTxt,
+                mentions: [_ausM.mentionJid].filter(Boolean),
+              },
+              { quoted: info },
+            );
+          } catch (ausCmdErr) {
+            console.error("[AUSENTE] Erro no comando:", ausCmdErr?.message || ausCmdErr);
+            reply(`❌ Não foi possível registrar sua ausência. Tente novamente.`);
           }
-
-          const _ausExtraPn =
-            senderAlt && !String(senderAlt).endsWith("@lid") ? senderAlt : null;
-          const _ausM = resolveMentionForMember(sender, groupMembers, _ausExtraPn);
-          const _ausTxt = buildAusenteActivatedMessage({
-            mentionTag: _ausM.tag,
-            entry: _ausRes.entry,
-            updated: _ausRes.updated,
-            prefix,
-          });
-
-          await conn.sendMessage(
-            from,
-            {
-              text: _ausTxt,
-              mentions: [_ausM.mentionJid].filter(Boolean),
-            },
-            { quoted: info },
-          );
           break;
         }
 
@@ -19607,10 +19530,11 @@ _Remove da lista negra global_
                 : `*${_parsed.label}* _(válido para todos os comandos)_`;
 
               const _asCustomTxt =
-                `> 🛡️ *Anti-Spam & Anti-Flood ativados!*\n` +
+                `> 🛡️ *Anti-Spam & Anti-Flood Individual ativados!*\n` +
                 `> ⏱️ Tempo entre comandos: ${_modoTempoTxt}\n` +
-                `> 🌊 Anti-Flood: *Ativo junto* _(links, vídeos, figurinhas, mídias e mensagens → ADV 3/3 = ban)_\n` +
-                `> 💡 Alterar tempo: \`${prefix}antispam 5s\` · \`${prefix}antispam 15s\` · \`${prefix}antispam 1m\` · \`${prefix}infospam\``;
+                `> 🌊 Anti-Flood individual: *Ativo junto* _(rajada de 1 membro → ADV 3/3 = ban)_\n` +
+                `> 💡 Alterar tempo: \`${prefix}antispam 5s\` · \`${prefix}antispam 15s\` · \`${prefix}antispam 1m\` · \`${prefix}infoantispam\`\n` +
+                `> 🚦 Para tumulto coletivo (vários membros no mesmo segundo, sem ADV): \`${prefix}antivarzea\``;
 
               await conn.sendMessage(from, { text: _asCustomTxt }, { quoted: info });
               break;
@@ -19630,12 +19554,13 @@ _Remove da lista negra global_
               : `*${ANTISPAM_CFG.cmdCooldownMs / 1000}s* _(padrão · menus/play ${ANTISPAM_CFG.menuCooldownMs / 1000}s)_`;
 
             const _asTxt = _asStatus
-              ? `> 🛡️ *Anti-Spam & Anti-Flood ativados!*\n` +
+              ? `> 🛡️ *Anti-Spam & Anti-Flood Individual ativados!*\n` +
                 `> ⏱️ Comandos: 1 a cada ${_tempoAtivoTxt} por pessoa\n` +
-                `> 🌊 Anti-Flood: *Ativo junto* _(links, vídeos, figurinhas, mídias e mensagens → ADV 3/3 = ban)_\n` +
+                `> 🌊 Anti-Flood individual: *Ativo junto* _(rajada de 1 membro → ADV 3/3 = ban)_\n` +
                 `> 🔇 Aviso repetitivo limitado a *1x a cada 5 min* _(reação ⚠️ nas demais)_ · ADMs/dono isentos\n` +
-                `> 💡 Personalizar tempo: \`${prefix}antispam 5s\` · \`${prefix}antispam 15s\` · \`${prefix}antispam 1m\` · \`${prefix}infospam\``
-              : `> 🔓 *Anti-Spam & Anti-Flood desativados*`;
+                `> 💡 Personalizar tempo: \`${prefix}antispam 5s\` · \`${prefix}antispam 15s\` · \`${prefix}antispam 1m\` · \`${prefix}infoantispam\`\n` +
+                `> 🚦 Flood coletivo (separado, sem ADV): \`${prefix}antivarzea\``
+              : `> 🔓 *Anti-Spam & Anti-Flood Individual desativados*`;
 
             await conn.sendMessage(from, { text: _asTxt }, { quoted: info });
           } catch (e) {
@@ -19731,25 +19656,134 @@ _Remove da lista negra global_
             : `> 🎨 *Padrão:* *${ANTISPAM_CFG.cmdCooldownMs / 1000}s* _(menus e play: ${ANTISPAM_CFG.menuCooldownMs / 1000}s)_\n`;
 
           const _infoAsTxt =
-            `🛡️ *Guia — Anti-Spam & Anti-Flood*\n` +
+            `🛡️ *Guia — Anti-Spam & Anti-Flood Individual*\n` +
             `> Status neste grupo: *${_grpAtivo ? "✅ Ativo" : "❌ Desativado"}*\n\n` +
             `*Cooldown de comandos por membro:*\n` +
             _cooldownDesc +
             `> 🔧 *Personalizar tempo (ADMs):* \`${prefix}antispam 5s\` · \`${prefix}antispam 15s\` · \`${prefix}antispam 1m\` · \`${prefix}antispam padrao\`\n\n` +
-            `*Anti-Flood integrado (ativa junto com o Anti-Spam):*\n` +
+            `*Anti-Flood Individual (rajada de 1 membro):*\n` +
             `> 🔗 *Links:* ${ANTISPAM_CFG.linkLimit} em ${ANTISPAM_CFG.linkWindowMs / 1000}s · 🎬 *Vídeos:* ${ANTISPAM_CFG.videoLimit} em ${ANTISPAM_CFG.videoWindowMs / 1000}s\n` +
             `> 🎭 *Figurinhas:* ${ANTISPAM_CFG.stickerLimit} em ${ANTISPAM_CFG.stickerWindowMs / 1000}s · 🖼️ *Mídias:* ${ANTISPAM_CFG.mediaLimit} em ${ANTISPAM_CFG.mediaWindowMs / 1000}s\n` +
             `> 💬 *Mensagens:* ${ANTISPAM_CFG.msgLimit} em ${ANTISPAM_CFG.msgWindowMs / 1000}s _(${ANTISPAM_CFG.repeatLimit} repetidas / ${ANTISPAM_CFG.mixedLimit} mistas)_\n` +
             `> 🔇 *Anti-poluição:* aviso de comando enviado *1x a cada ${Math.round(ANTISPAM_CFG.cmdNoticeCooldownMs / 60000)} min* por membro _(nas tentativas extras apenas reage com ⚠️)_\n\n` +
-            `*Punições (\`${prefix}perfil\` / \`${prefix}advertidos\`):*\n` +
+            `*Punições individuais (\`${prefix}perfil\` / \`${prefix}advertidos\`):*\n` +
             `• 1ª vez: *1/3 ADV* · 2ª vez: *2/3 ADV* · 3ª vez: *BAN automático*\n\n` +
-            `> ✅ ADMs e dono são isentos · Ativar/desativar: \`${prefix}antispam\``;
+            `> ✅ ADMs e dono são isentos · Ativar/desativar: \`${prefix}antispam\`\n` +
+            `> 🚦 _Para tumulto coletivo (vários membros no mesmo segundo, sem ADV), use \`${prefix}antivarzea\` · \`${prefix}infoantivarzea\`_`;
 
           reply(_infoAsTxt);
           break;
         }
 
         // ════════════════ FIM SISTEMA ANTI-SPAM ════════════════
+
+        // ══════════════════ SISTEMA ANTI-VÁRZEA (SEPARADO) ══════════════════
+
+        // ── ADM: Ativar/Desativar ou Ajustar Sensibilidade do Anti-Várzea ao Vivo ──
+        case "antivarzea":
+        case "antivárzea":
+        case "antitumulto": {
+          if (!isGroup) return reply(Res_SoGrupo);
+          if (!isGroupAdmins && !SoDono) return reply(Res_SoAdm);
+
+          try {
+            const _avFile = `./dados/grupos/${from}.json`;
+            let _avData = [{}];
+            if (fs.existsSync(_avFile)) {
+              _avData = JSON.parse(fs.readFileSync(_avFile, "utf8"));
+              if (!Array.isArray(_avData) || !_avData[0]) _avData = [{}];
+            }
+
+            const _avArg = q ? q.trim() : "";
+
+            // Se o ADM informou limite personalizado (ex: !antivarzea 5, !antivarzea 8, !antivarzea padrao)
+            if (_avArg) {
+              const _parsedAv = parseAntiVarzeaThreshold(_avArg);
+              if (!_parsedAv.ok) {
+                return reply(
+                  `> ❌ Valor inválido.\n` +
+                    `> Use: \`${prefix}antivarzea\` _(liga/desliga)_ ou \`${prefix}antivarzea 5\` · \`${prefix}antivarzea 8\` · \`${prefix}antivarzea padrao\` _(${ANTIVARZEA_MIN_USERS} a ${ANTIVARZEA_MAX_USERS} membros diferentes no mesmo segundo)_.`,
+                );
+              }
+
+              _avData[0].antivarzea = true;
+              _avData[0].antivarzeaMinUsers = _parsedAv.isDefault ? null : _parsedAv.minUsers;
+              fs.writeFileSync(_avFile, JSON.stringify(_avData, null, 2), "utf8");
+              if (dataGp?.[0]) {
+                dataGp[0].antivarzea = true;
+                dataGp[0].antivarzeaMinUsers = _avData[0].antivarzeaMinUsers;
+              }
+              resetAntiVarzeaState(from);
+
+              const _avTxtCustom =
+                `> 🚦 *Anti-Várzea ao Vivo ativado!*\n` +
+                `> 👥 Gatilho ao vivo: *${_parsedAv.minUsers}+ membros diferentes* mandando mensagem no mesmo segundo\n` +
+                `> 🔒 Ação: fecha o grupo por *${Math.round(ANTIVARZEA_CFG.pauseDurationMs / 1000)}s* com aviso divertido _(sem marcar todos e sem aplicar ADV)_ e reabre sozinho\n` +
+                `> 💡 Guia completo: \`${prefix}infoantivarzea\``;
+
+              await conn.sendMessage(from, { text: _avTxtCustom }, { quoted: info });
+              break;
+            }
+
+            // Sem argumento: toggle liga/desliga (preservando sensibilidade configurada ou padrão 5)
+            const _avAtual = _avData[0].antivarzea === true;
+            const _avStatus = !_avAtual;
+            _avData[0].antivarzea = _avStatus;
+            fs.writeFileSync(_avFile, JSON.stringify(_avData, null, 2), "utf8");
+            if (dataGp?.[0]) dataGp[0].antivarzea = _avStatus;
+            resetAntiVarzeaState(from);
+
+            const _savedMinUsers =
+              Number(_avData[0].antivarzeaMinUsers) || ANTIVARZEA_CFG.burstMinUniqueUsers;
+
+            const _avTxt = _avStatus
+              ? `> 🚦 *Anti-Várzea ao Vivo ativado!*\n` +
+                `> 📊 Monitoramento em tempo real: *${_savedMinUsers}+ membros diferentes* falando no mesmo segundo _(ou rajada coletiva de figurinhas/mídias)_\n` +
+                `> 🔒 Ação: fecha o grupo por *${Math.round(ANTIVARZEA_CFG.pauseDurationMs / 1000)}s* com aviso divertido _(sem marcar todos)_ e reabre automaticamente\n` +
+                `> 🆓 *Independente do Anti-Flood:* não aplica advertência (ADV) e não bane ninguém\n` +
+                `> 💡 Ajustar limite: \`${prefix}antivarzea 5\` · \`${prefix}antivarzea 8\` · \`${prefix}infoantivarzea\``
+              : `> 🔓 *Anti-Várzea ao Vivo desativado*`;
+
+            await conn.sendMessage(from, { text: _avTxt }, { quoted: info });
+          } catch (e) {
+            reply(`> ❌ Erro ao alterar anti-várzea: ${e.message}`);
+          }
+          break;
+        }
+
+        // ── Tutorial Anti-Várzea ao Vivo ──
+        case "infoantivarzea":
+        case "infovarzea":
+        case "antivarzeainfo": {
+          const _avAtivo = dataGp?.[0]?.antivarzea === true;
+          const _avCustomMin = Number(dataGp?.[0]?.antivarzeaMinUsers) || 0;
+          const _avEfetivo = _avCustomMin || ANTIVARZEA_CFG.burstMinUniqueUsers;
+          const _avStats = getAntiVarzeaLiveStats(from);
+
+          const _infoAvTxt =
+            `🚦 *Guia — Sistema Anti-Várzea ao Vivo*\n` +
+            `> Status neste grupo: *${_avAtivo ? "✅ Ativo" : "❌ Desativado"}*\n` +
+            `> Limite atual: *${_avEfetivo}+ membros diferentes* no mesmo segundo` +
+            (_avStats.pauseCount > 0 ? ` · Pausas hoje: *${_avStats.pauseCount}*` : "") +
+            `\n\n` +
+            `*Como funciona ao vivo:*\n` +
+            `> 📊 O bot monitora em tempo real quantos *membros diferentes* estão mandando mensagens, figurinhas ou vídeos por segundo.\n` +
+            `> 🌪️ Se *${_avEfetivo}+ pessoas diferentes* dispararem no mesmo segundo _(ou vários membros fizerem rajada coletiva seguida)_, o bot entende que virou várzea.\n` +
+            `> 🔒 Fecha o grupo, envia um aviso descontraído *(sem marcar todo mundo)* e *reabre sozinho após ${Math.round(ANTIVARZEA_CFG.pauseDurationMs / 1000)} segundos*.\n\n` +
+            `*Totalmente separado do Anti-Flood (ADV):*\n` +
+            `> • *Anti-Várzea (\`${prefix}antivarzea\`):* age apenas em tumulto coletivo de vários membros · *nunca aplica ADV nem bane*.\n` +
+            `> • *Anti-Flood Individual (\`${prefix}antispam\`):* age em rajada de 1 único membro e aplica *ADV (3/3 = ban)*.\n\n` +
+            `*Comandos (ADMs):*\n` +
+            `> • \`${prefix}antivarzea\` — ativar ou desativar\n` +
+            `> • \`${prefix}antivarzea 5\` / \`${prefix}antivarzea 8\` — definir nº de membros simultâneos _(${ANTIVARZEA_MIN_USERS} a ${ANTIVARZEA_MAX_USERS})_\n` +
+            `> • \`${prefix}antivarzea padrao\` — voltar ao padrão _(${ANTIVARZEA_CFG.burstMinUniqueUsers} membros)_\n\n` +
+            `> ✅ ADMs e dono são isentos · Requer o bot como *admin*`;
+
+          reply(_infoAvTxt);
+          break;
+        }
+
+        // ════════════════ FIM SISTEMA ANTI-VÁRZEA ════════════════
 
         // ─────────────────────────────────────────────────────────────────
 
@@ -20814,34 +20848,6 @@ _Remove da lista negra global_
             } catch (e) {
               reply(_novTxt);
             }
-          }
-          break;
-
-        case "novidadesgrupos":
-        case "novidadesall":
-        case "transmisaonovidades":
-        case "transmissaonovidades":
-        case "bcnovidades":
-        case "attgrupos":
-          {
-            const _isOwner =
-              SoDono ||
-              isBot ||
-              (extractNumber(sender) &&
-                [setting.numerodono, dono1, dono2, dono3, dono4, dono5, dono6]
-                  .map(extractNumber)
-                  .includes(extractNumber(sender)));
-            if (!_isOwner) return reply(Res_SoDono);
-
-            await conn.sendMessage(from, { react: { text: "📢", key: info.key } });
-
-            broadcastNovidades(conn, {
-              targetDono: setting.numerodono,
-              replyChat: from,
-              customText: q.trim() || "",
-            }).catch((errBc) => {
-              reply(`❌ Erro na transmissão: ${errBc?.message || errBc}`);
-            });
           }
           break;
 
@@ -24404,4 +24410,3 @@ _→ Áudio enviado todo dia às 14:30_
 };
 
 module.exports = startAle;
-module.exports.broadcastNovidades = broadcastNovidades;

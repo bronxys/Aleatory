@@ -216,41 +216,44 @@ function findMutedEntry(groupId, candidates, groupMembers = null, options = {}) 
   const keys = Object.keys(mutedUsers);
   if (keys.length === 0) return null;
 
-  const { jids, digits } = _collectIdentityTokens(candidates, groupMembers);
+  // Fast-path O(1): usa apenas identificadores diretos da mensagem (sem varrer 1000+ groupMembers!)
+  let { jids, digits } = _collectIdentityTokens(candidates, null);
   if (jids.size === 0 && digits.size === 0) return null;
 
-  const now = Date.now();
-  let matchedKey = null;
-
-  for (const key of keys) {
-    const entry = mutedUsers[key];
-    if (!entry || typeof entry !== "object") continue;
-
-    const entryTokens = _collectIdentityTokens([key, ...(entry.aliases || [])]);
-    let hit = false;
-    for (const j of jids) {
-      if (entryTokens.jids.has(j)) {
-        hit = true;
-        break;
+  const findMatchInMuted = (tokJids, tokDigits) => {
+    for (const key of keys) {
+      const entry = mutedUsers[key];
+      if (!entry || typeof entry !== "object") continue;
+      const entryTokens = _collectIdentityTokens([key, ...(entry.aliases || [])], null);
+      for (const j of tokJids) {
+        if (entryTokens.jids.has(j)) return key;
+      }
+      for (const d of tokDigits) {
+        if (entryTokens.digits.has(d)) return key;
       }
     }
-    if (!hit) {
-      for (const d of digits) {
-        if (entryTokens.digits.has(d)) {
-          hit = true;
-          break;
-        }
-      }
-    }
+    return null;
+  };
 
-    if (hit) {
-      matchedKey = key;
-      break;
+  let matchedKey = findMatchInMuted(jids, digits);
+
+  // Fallback lento (só para mutados legados antigos que ainda não têm par LID+PN salvo em aliases)
+  if (!matchedKey && Array.isArray(groupMembers) && groupMembers.length > 0) {
+    const hasLegacyWithoutAliases = keys.some((k) => {
+      const e = mutedUsers[k];
+      return !Array.isArray(e?.aliases) || e.aliases.length < 2;
+    });
+    if (hasLegacyWithoutAliases) {
+      const expanded = _collectIdentityTokens(candidates, groupMembers);
+      jids = expanded.jids;
+      digits = expanded.digits;
+      matchedKey = findMatchInMuted(jids, digits);
     }
   }
 
   if (!matchedKey) return null;
 
+  const now = Date.now();
   const entry = mutedUsers[matchedKey];
   // Auto-expirar apenas mutes com prazo definido já vencido
   if (entry.expiresAt) {
