@@ -199,42 +199,131 @@ function _applyParticipantUpdateToCache(groupId, action, participants) {
 
 // ═══════════════════════════════════════════════════════════
 // FUNÇÃO PARA BUSCAR VERSÃO MAIS RECENTE DO WA WEB
+// Prioriza a versão AO VIVO da Meta (web.whatsapp.com/sw.js) para não depender
+// de PRs/releases do Baileys, com piso mínimo atualizado (PR #2939: 2.3000.1056491763)
 // ═══════════════════════════════════════════════════════════
-async function getWAVersionFromWPP() {
-  // ═══ TENTATIVA 1: fetchLatestBaileysVersion (fonte oficial do Baileys) ═══
+const MIN_WA_WEB_VERSION = [2, 3000, 1056491763];
+const WA_VERSION_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutos
+let _cachedWAVersion = null;
+let _cachedWAVersionAt = 0;
+let _cachedWAVersionSource = "";
+
+function _isValidWAVersion(v) {
+  return (
+    Array.isArray(v) &&
+    v.length === 3 &&
+    v.every((n) => Number.isFinite(Number(n)) && Number(n) >= 0)
+  );
+}
+
+function _compareWAVersion(a, b) {
+  for (let i = 0; i < 3; i++) {
+    const diff = Number(a[i]) - Number(b[i]);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function _pickNewerWAVersion(candidate, baseline = MIN_WA_WEB_VERSION) {
+  if (!_isValidWAVersion(candidate)) return [...baseline];
+  const norm = candidate.map((n) => Number(n));
+  return _compareWAVersion(norm, baseline) >= 0 ? norm : [...baseline];
+}
+
+function _invalidateWAVersionCache() {
+  _cachedWAVersion = null;
+  _cachedWAVersionAt = 0;
+  _cachedWAVersionSource = "";
+}
+
+async function getWAVersionFromWPP(forceRefresh = false) {
+  if (
+    !forceRefresh &&
+    _cachedWAVersion &&
+    Date.now() - _cachedWAVersionAt < WA_VERSION_CACHE_TTL_MS
+  ) {
+    return [..._cachedWAVersion];
+  }
+
+  let bestVersion = [...MIN_WA_WEB_VERSION];
+  let source = "fallback-pr2939";
+
+  // ═══ TENTATIVA 1: fetchLatestWaWebVersion (AO VIVO direto de web.whatsapp.com/sw.js) ═══
   try {
-    const baileys = await import("@whiskeysockets/baileys");
-    const fetchVer = baileys.fetchLatestBaileysVersion;
-    if (fetchVer) {
-      const { version } = await fetchVer();
-      if (version && Array.isArray(version)) {
-        return version;
+    const baileys = _baileysMod || (await import("@whiskeysockets/baileys"));
+    const fetchWaWeb = baileys.fetchLatestWaWebVersion;
+    if (typeof fetchWaWeb === "function") {
+      const fetchOpts =
+        typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? { signal: AbortSignal.timeout(10000) }
+          : {};
+      const res = await fetchWaWeb(fetchOpts);
+      if (res?.isLatest && _isValidWAVersion(res.version)) {
+        if (_compareWAVersion(res.version, bestVersion) >= 0) {
+          bestVersion = res.version.map(Number);
+          source = "wa-web-live";
+        }
       }
     }
   } catch { }
 
-  // ═══ TENTATIVA 2: WPPConnect (scraping de versão) ═══
-  try {
-    const _axiosWPP = require('axios');
-    const response = await _axiosWPP.get('https://wppconnect.io/pt-BR/whatsapp-versions/', {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'pt-BR,pt;q=0.9',
-      },
-      timeout: 10000
-    });
+  // ═══ TENTATIVA 2: WPPConnect (pega a MAIOR revisão 2.3000.x listada) ═══
+  if (source === "fallback-pr2939") {
+    try {
+      const _axiosWPP = require("axios");
+      const response = await _axiosWPP.get("https://wppconnect.io/pt-BR/whatsapp-versions/", {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "pt-BR,pt;q=0.9",
+        },
+        timeout: 10000,
+      });
 
-    const regex = /2\.3000\.(\d+)/;
-    const match = response.data.match(regex);
+      const html = String(response?.data || "");
+      const matches = [...html.matchAll(/2\.3000\.(\d{7,12})/g)];
+      let maxRev = 0;
+      for (const m of matches) {
+        const rev = Number(m[1]);
+        if (Number.isFinite(rev) && rev > maxRev) maxRev = rev;
+      }
+      if (maxRev > 0) {
+        const cand = [2, 3000, maxRev];
+        if (_compareWAVersion(cand, bestVersion) >= 0) {
+          bestVersion = cand;
+          source = "wppconnect";
+        }
+      }
+    } catch { }
+  }
 
-    if (match?.[1]) {
-      return [2, 3000, +match[1]];
-    }
-  } catch { }
+  // ═══ TENTATIVA 3: fetchLatestBaileysVersion (GitHub master do Baileys) ═══
+  if (source === "fallback-pr2939") {
+    try {
+      const baileys = _baileysMod || (await import("@whiskeysockets/baileys"));
+      const fetchVer = baileys.fetchLatestBaileysVersion;
+      if (typeof fetchVer === "function") {
+        const fetchOpts =
+          typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+            ? { signal: AbortSignal.timeout(10000) }
+            : {};
+        const res = await fetchVer(fetchOpts);
+        if (res?.isLatest && _isValidWAVersion(res.version)) {
+          if (_compareWAVersion(res.version, bestVersion) >= 0) {
+            bestVersion = res.version.map(Number);
+            source = "baileys-master";
+          }
+        }
+      }
+    } catch { }
+  }
 
-  // ═══ FALLBACK: versão fixa segura ═══
-  return null;
+  bestVersion = _pickNewerWAVersion(bestVersion, MIN_WA_WEB_VERSION);
+  _cachedWAVersion = [...bestVersion];
+  _cachedWAVersionAt = Date.now();
+  _cachedWAVersionSource = source;
+  return [...bestVersion];
 }
 
 // Importar sistema de menu profissional
@@ -390,6 +479,7 @@ try {
 // Variáveis globais para controle de conexão
 let connectionMethod = null; // 'pairing' ou 'qr'
 let usePairingCode = false;
+let _savedPairingPhone = null; // Número salvo para não pedir de novo em retries de pareamento
 
 function coletarNumeros(inputString) {
   return inputString.replace(/\D/g, "");
@@ -552,6 +642,7 @@ async function loadBaileys() {
   _baileysUtils = {
     useMultiFileAuthState: _baileysMod.useMultiFileAuthState,
     fetchLatestBaileysVersion: _baileysMod.fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion: _baileysMod.fetchLatestWaWebVersion,
     makeCacheableSignalKeyStore: _baileysMod.makeCacheableSignalKeyStore,
     isJidStatusBroadcast: _baileysMod.isJidStatusBroadcast,
     isJidNewsletter: _baileysMod.isJidNewsletter,
@@ -730,12 +821,35 @@ async function createConnection() {
       DisconnectReason,
     } = _baileysUtils;
 
-    // ═══ FLAG: primeira conexão (QR/código recém-escaneado) ═══
-    const _isFirstConnection = !fs.existsSync(`${qrcode}/creds.json`);
+    // ═══ FLAG: primeira conexão (sem creds.json ou pareamento anterior inacabado com registered: false) ═══
+    let _hasRegisteredCreds = false;
+    try {
+      if (fs.existsSync(`${qrcode}/creds.json`)) {
+        const _cCheck = JSON.parse(fs.readFileSync(`${qrcode}/creds.json`, "utf8"));
+        _hasRegisteredCreds = Boolean(_cCheck && _cCheck.registered === true && _cCheck.me?.id);
+      }
+    } catch { }
+    const _isFirstConnection = !_hasRegisteredCreds;
 
-    // Exibir menu de seleção se não houver sessão ativa
+    // Exibir menu de seleção se não houver sessão ativa (e método ainda não escolhido)
     if (_isFirstConnection) {
-      await selectConnectionMethod();
+      if (!connectionMethod) {
+        await selectConnectionMethod();
+      }
+      // Pedir e validar o número ANTES de abrir o WebSocket (evita timeout/queda enquanto o cliente digita!)
+      if (usePairingCode && !_savedPairingPhone) {
+        while (true) {
+          const phoneNumber = await question(
+            `${colors.brightCyan}${symbols.arrow}${colors.reset} Digite o número do WhatsApp (com DDI, sem +):\n`
+          );
+          const cleaned = coletarNumeros(phoneNumber);
+          if (cleaned.length >= 10 && cleaned.length <= 15) {
+            _savedPairingPhone = cleaned;
+            break;
+          }
+          showError("Número inválido! Use apenas números com DDI (ex: 5511999999999).");
+        }
+      }
     } else if (!_bannerShownOnce) {
       _bannerShownOnce = true;
       // ═══ INICIALIZAÇÃO — Banner Natalino Animado (apenas 1x ao iniciar) ═══
@@ -754,16 +868,19 @@ async function createConnection() {
       console.log("\x1b[36m[CONEXÃO]\x1b[0m Reconectando ao WhatsApp...");
     }
 
-    let pairingPhoneNumber = null;
     const { state, saveCreds } = await useMultiFileAuthState(qrcode);
 
-    // ═══ BUSCAR VERSÃO ATUALIZADA DO WA WEB ═══
-    const waVersion = await getWAVersionFromWPP() || [2, 3000, 1044006379];
+    // ═══ BUSCAR VERSÃO ATUALIZADA DO WA WEB (AO VIVO + PISO PR #2939) ═══
+    const waVersion = await getWAVersionFromWPP();
+    console.log(
+      `\x1b[36m[WA-WEB]\x1b[0m Versão: ${waVersion.join(".")} (${_cachedWAVersionSource || "padrão"})`,
+    );
 
     const conn = _makeWASocket({
       logger: _logger,
       version: waVersion,
       browser: Browsers.ubuntu("Chrome"),
+      printQRInTerminal: false,
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, _logger),
@@ -845,39 +962,80 @@ async function createConnection() {
     // NÃO atualizar global.conn aqui — só quando connection === "open"
     // Isso evita que schedulers usem um socket que ainda não conectou
 
-    // Solicitar código de pareamento se necessário
-    if (
+    // Registrar creds.update IMEDIATAMENTE (requestPairingCode emite creds.update!)
+    conn.ev.on("creds.update", saveCreds);
+
+    // Controle de solicitação de código de pareamento (disparado só após handshake pronto)
+    const _needsPairing = Boolean(
       usePairingCode &&
-      !fs.existsSync(`${qrcode}/creds.json`) &&
-      !conn.authState.creds.registered
-    ) {
-      const phoneNumber = await question(
-        `${colors.brightCyan}${symbols.arrow}${colors.reset} Digite o número do WhatsApp (com DDI, sem +):\n`
-      );
+      !conn.authState.creds.registered &&
+      _savedPairingPhone
+    );
+    let _pairingRequested = false;
+    let _pairingLoading = _needsPairing ? showLoading("Conectando ao WhatsApp para gerar código...") : null;
+    let _pairingFallbackTimer = null;
+    let _socketClosed = false;
 
-      pairingPhoneNumber = coletarNumeros(phoneNumber);
-
-      if (pairingPhoneNumber.length < 10) {
-        showError("Número inválido! Tentando reconectar em 5s...");
-        await new Promise(r => setTimeout(r, 5000));
-        _isReconnecting = false; // Liberar flag antes de reconectar
-        return createConnection(); // Reconectar em vez de process.exit
+    const _stopPairingLoading = (msg = "") => {
+      if (_pairingLoading) {
+        stopLoading(_pairingLoading, msg);
+        _pairingLoading = null;
       }
+      if (_pairingFallbackTimer) {
+        clearTimeout(_pairingFallbackTimer);
+        _pairingFallbackTimer = null;
+      }
+    };
 
-      const loadingInterval = showLoading("Gerando código...");
-      await delay(3000);
+    const _triggerPairingCodeRequest = async () => {
+      if (!_needsPairing || _pairingRequested || _socketClosed) return;
+      if (conn.authState.creds.registered) return;
+      _pairingRequested = true;
+      if (_pairingFallbackTimer) {
+        clearTimeout(_pairingFallbackTimer);
+        _pairingFallbackTimer = null;
+      }
 
       try {
-        const code = await conn.requestPairingCode(pairingPhoneNumber);
-        stopLoading(loadingInterval, "Código gerado!");
-        console.log(`\nCÓDIGO DE PAREAMENTO: ${code}\n`);
+        await delay(1500);
+        if (_socketClosed || conn.authState.creds.registered) {
+          _stopPairingLoading("");
+          return;
+        }
+        const rawCode = await conn.requestPairingCode(_savedPairingPhone);
+        const formattedCode =
+          typeof rawCode === "string" && rawCode.length === 8
+            ? `${rawCode.slice(0, 4)}-${rawCode.slice(4)}`
+            : rawCode;
+        _stopPairingLoading("Código gerado!");
+        console.log(`\n  🔑 CÓDIGO DE PAREAMENTO: \x1b[1m\x1b[32m${formattedCode}\x1b[0m\n`);
       } catch (error) {
-        stopLoading(loadingInterval, "");
-        showError("Erro ao gerar código! Tentando reconectar...");
-        await new Promise(r => setTimeout(r, 5000));
-        _isReconnecting = false; // Liberar flag antes de reconectar
-        return createConnection(); // Reconectar em vez de process.exit
+        _stopPairingLoading("");
+        const errCode = error?.output?.statusCode || error?.data || "";
+        const errMsg = error?.message || String(error || "erro desconhecido");
+        if (errCode === 405 || /405|Connection Closed|outdated/i.test(errMsg)) {
+          _invalidateWAVersionCache();
+        }
+        showError(
+          `Erro ao gerar código (${errCode ? `${errCode} - ` : ""}${errMsg})! Tentando reconectar...`
+        );
+        // Se o socket ainda não disparou 'close', força fechamento limpo para o handler reconectar
+        if (!_socketClosed) {
+          _socketClosed = true;
+          try { conn.ev.removeAllListeners(); } catch { }
+          try { conn.end(undefined); } catch { }
+          await new Promise(r => setTimeout(r, 5000));
+          _isReconnecting = false;
+          createConnection();
+        }
       }
+    };
+
+    if (_needsPairing) {
+      // Fallback caso o servidor não emita 'qr' antes de estabilizar o WebSocket
+      _pairingFallbackTimer = setTimeout(() => {
+        _triggerPairingCodeRequest();
+      }, 4000);
     }
 
     // ── Registrar handlers de mensagens e grupos UMA ÚNICA VEZ neste socket (evita duplicação se 'open' disparar 2x) ──
@@ -917,12 +1075,17 @@ async function createConnection() {
       try {
         const { connection, lastDisconnect, qr } = update;
 
-        if (qr && !usePairingCode) {
+        // No modo código de pareamento, o primeiro evento 'qr' confirma que o handshake Noise terminou
+        if (qr && _needsPairing && !_pairingRequested) {
+          _triggerPairingCodeRequest();
+        } else if (qr && !usePairingCode) {
           const qrcodeTerminal = require("qrcode-terminal");
           qrcodeTerminal.generate(qr, { small: true });
         }
 
         if (connection === "close") {
+          _socketClosed = true;
+          _stopPairingLoading("");
           // Limpar global.conn para que schedulers não tentem enviar em socket morto
           if (global.conn === conn) global.conn = null;
           _isReconnecting = false;
@@ -936,6 +1099,19 @@ async function createConnection() {
           // Em erro 500 (badSession / Stream Errored), limpar cache puro do Baileys antes de reconectar
           if (reason === 500 || reason === DisconnectReason.badSession) {
             _baileysGroupCache.flushAll();
+          }
+
+          // Em erro 405 (versão WA Web rejeitada pela Meta), invalidar cache de versão imediatamente!
+          if (reason === 405) {
+            _invalidateWAVersionCache();
+            if (!conn.authState.creds.registered) {
+              console.log(
+                `\x1b[33m[WA-WEB]\x1b[0m WhatsApp recusou a conexão com 405 (${detailSuffix || "versão desatualizada"}). Buscando versão mais recente e reconectando em 5s...`
+              );
+              await new Promise(r => setTimeout(r, 5000));
+              createConnection();
+              return;
+            }
           }
 
           // ── SESSÃO ENCERRADA (LoggedOut), BAN/PROIBIDO (403), CONFLITO (440) ou CREDENCIAIS (401/405) ──
@@ -989,6 +1165,8 @@ async function createConnection() {
           createConnection();
 
         } else if (connection === "open") {
+          _stopPairingLoading("");
+          _savedPairingPhone = null;
           _reconnectAttempts = 0;
           _sessionErrorAttempts = 0;
           _isReconnecting = false;
@@ -1014,8 +1192,6 @@ async function createConnection() {
         console.error("[CONEXÃO] Erro no handler de connection.update:", e?.message || e);
       }
     });
-
-    conn.ev.on("creds.update", saveCreds);
 
     // Eventos de grupo - Sistema de Boas-Vindas + X9 Revelação de ADM
     conn.ev.on("group-participants.update", async (ale2) => {
