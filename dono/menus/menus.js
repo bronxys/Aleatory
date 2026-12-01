@@ -129,8 +129,9 @@ const adms = (prefix, sender) => {
 │ 么 ${prefix}listaavisos
 │ 么 ${prefix}removeraviso
 │ 么 ${prefix}limparavisos
-│ 么 ${prefix}fechargp "tempo"
-│ 么 ${prefix}abrirgp "tempo"
+│ 么 ${prefix}grupo a/f "tempo"
+│ 么 ${prefix}fechargp "hora"
+│ 么 ${prefix}abrirgp "hora"
 │ 么 ${prefix}listahorarios
 │ 么 ${prefix}delhorario
 │ 么 ${prefix}linkgp
@@ -161,7 +162,7 @@ const adms = (prefix, sender) => {
 │ 么 ${prefix}multiprefixo
 │ 么 ${prefix}atividades
 │ 么 ${prefix}x9
-│ 么 ${prefix}antispam
+│ 么 ${prefix}antispam "tempo"
 │ 么 ${prefix}antistatus
 │ 么 ${prefix}duelo
 ╰──────────╯

@@ -1,15 +1,17 @@
 const fs = require("fs");
 const path = require("path");
+const moment = require("moment-timezone");
 
 const DEFAULT_STORE_PATH = path.join(__dirname, "../json/horarios_grupo.json");
+const TIMEZONE = "America/Sao_Paulo";
 
-// Limites seguros (evita valores inválidos ou absurdos)
-const MAX_DURATION_MS = 30 * 24 * 60 * 60 * 1000; // 30 dias (720h)
-const MAX_SAFE_TIMEOUT_MS = 2147483647; // Limite 32-bit do setTimeout no Node.js (~24.8 dias)
-const RECONCILE_INTERVAL_MS = 10 * 1000; // Reconciliação de segurança caso conexão oscile
-const MAX_EXPIRED_GRACE_MS = 24 * 60 * 60 * 1000; // Executa vencidos em até 24h após restart
+// Limites seguros para contagem regressiva (!grupo a/f <tempo>)
+const MAX_DURATION_MS = 30 * 24 * 60 * 60 * 1000; // 30 dias
+const MAX_SAFE_TIMEOUT_MS = 2147483647; // ~24.8 dias (limite 32-bit do setTimeout)
+const RECONCILE_INTERVAL_MS = 10 * 1000; // Reconciliação de segurança + verificação de diários
+const MAX_EXPIRED_GRACE_MS = 24 * 60 * 60 * 1000;
 
-// Timers ativos por chave `${grupoId}:${tipo}`
+// Timers ativos de contagem regressiva por chave `${grupoId}:cd:${tipo}`
 const _activeTimers = new Map();
 // Trava anti-duplicação durante execução assíncrona
 const _executingKeys = new Set();
@@ -19,10 +21,11 @@ let _startupTimer = null;
 let _schedulerOpts = {
   storePath: DEFAULT_STORE_PATH,
   getConn: () => global.conn,
+  keepTimersRef: false,
 };
 
-function _timerKey(grupoId, tipo) {
-  return `${grupoId}:${tipo}`;
+function _cdTimerKey(grupoId, tipo) {
+  return `${grupoId}:cd:${tipo}`;
 }
 
 function _isConnReady(connOverride = null) {
@@ -36,20 +39,30 @@ function _isConnReady(connOverride = null) {
   }
 }
 
+function _isPermissionError(err) {
+  const code = String(
+    err?.output?.statusCode ?? err?.statusCode ?? err?.data ?? err?.code ?? "",
+  ).toLowerCase();
+  const msg = String(err?.message || err || "").toLowerCase();
+  return (
+    code === "401" ||
+    code === "403" ||
+    code === "404" ||
+    msg.includes("not-authorized") ||
+    msg.includes("forbidden") ||
+    msg.includes("item-not-found") ||
+    msg.includes("not a participant")
+  );
+}
+
 // ═══════════════════════════════════════════════════════════
-// PARSER SIMPLES DE TEMPO (SEGUNDOS, MINUTOS E HORAS)
-// Aceita SOMENTE quantidade + unidade:
-//   15s | 30 segundos | 15m | 15 minutos | 2h | 2 horas
+// 1) PARSER DE CONTAGEM REGRESSIVA (!grupo a/f 15s | 5m | 12h)
 // ═══════════════════════════════════════════════════════════
 
 function parseCountdownInput(rawInput) {
-  if (typeof rawInput !== "string") {
-    return { ok: false, reason: "empty" };
-  }
+  if (typeof rawInput !== "string") return { ok: false, reason: "empty" };
   const text = rawInput.trim();
-  if (!text) {
-    return { ok: false, reason: "empty" };
-  }
+  if (!text) return { ok: false, reason: "empty" };
 
   const normalized = text
     .toLowerCase()
@@ -59,14 +72,10 @@ function parseCountdownInput(rawInput) {
   const match = normalized.match(
     /^(\d+)\s*(s|seg|segs|segundo|segundos|m|min|mins|minuto|minutos|h|hr|hrs|hora|horas)$/,
   );
-
-  if (!match) {
-    return { ok: false, reason: "invalid_format" };
-  }
+  if (!match) return { ok: false, reason: "invalid_format" };
 
   const amount = parseInt(match[1], 10);
   const rawUnit = match[2];
-
   if (!Number.isFinite(amount) || amount <= 0) {
     return { ok: false, reason: "non_positive" };
   }
@@ -103,7 +112,7 @@ function parseCountdownInput(rawInput) {
 }
 
 function formatRemainingTime(ms) {
-  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const totalSec = Math.max(0, Math.ceil((Number(ms) || 0) / 1000));
   if (totalSec === 0) return "agora";
 
   const hours = Math.floor(totalSec / 3600);
@@ -118,25 +127,139 @@ function formatRemainingTime(ms) {
 }
 
 // ═══════════════════════════════════════════════════════════
-// PERSISTÊNCIA EM DISCO (SOBREVIVE A REINICIALIZAÇÕES)
+// 2) PARSER DE HORÁRIO DIÁRIO AUTOMÁTICO (!abrirgp / !fechargp)
+// Aceita sem burocracia:
+//   "05:00" | "5:00" | "05h" | "05h30" | "diario 05:00" | "diário 00:00"
+//   Opcional (retrocompatível): "data 25/12/2026 08:00" | "25/12/2026 08:00"
 // ═══════════════════════════════════════════════════════════
+
+function _normalizeClockToken(token) {
+  if (!token) return null;
+  const clean = String(token).trim().toLowerCase();
+  let m = clean.match(/^(\d{1,2}):(\d{2})$/);
+  if (m) {
+    const h = parseInt(m[1], 10);
+    const min = parseInt(m[2], 10);
+    if (h >= 0 && h <= 23 && min >= 0 && min <= 59) {
+      return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+    }
+    return null;
+  }
+  m = clean.match(/^(\d{1,2})h(\d{2})?$/);
+  if (m) {
+    const h = parseInt(m[1], 10);
+    const min = m[2] ? parseInt(m[2], 10) : 0;
+    if (h >= 0 && h <= 23 && min >= 0 && min <= 59) {
+      return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+    }
+    return null;
+  }
+  return null;
+}
+
+function _isValidDateBR(str) {
+  const m = String(str || "").match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (!m) return false;
+  const dd = parseInt(m[1], 10);
+  const mm = parseInt(m[2], 10);
+  const yyyy = parseInt(m[3], 10);
+  if (mm < 1 || mm > 12 || dd < 1 || dd > 31 || yyyy < 2024 || yyyy > 2100) return false;
+  return moment(`${m[1]}/${m[2]}/${m[3]}`, "DD/MM/YYYY", true).isValid();
+}
+
+function parseDailyScheduleInput(rawInput) {
+  if (typeof rawInput !== "string") return { ok: false, reason: "empty" };
+  const text = rawInput.trim();
+  if (!text) return { ok: false, reason: "empty" };
+
+  const norm = text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+  const parts = norm.split(/\s+/).filter(Boolean);
+
+  // Caso 1: "05:00" | "5:00" | "05h" | "05h30" (direto = diário!)
+  if (parts.length === 1) {
+    const clock = _normalizeClockToken(parts[0]);
+    if (clock) return { ok: true, modo: "diario", valor: clock, hora: clock };
+    return { ok: false, reason: "invalid_time" };
+  }
+
+  // Caso 2: "diario 05:00" | "todos 05:00"
+  if (parts.length === 2 && (parts[0] === "diario" || parts[0] === "diaria" || parts[0] === "todos")) {
+    const clock = _normalizeClockToken(parts[1]);
+    if (clock) return { ok: true, modo: "diario", valor: clock, hora: clock };
+    return { ok: false, reason: "invalid_time" };
+  }
+
+  // Caso 3: "25/12/2026 08:00" (data específica direta)
+  if (parts.length === 2 && _isValidDateBR(parts[0])) {
+    const clock = _normalizeClockToken(parts[1]);
+    if (clock) return { ok: true, modo: "data", valor: `${parts[0]} ${clock}`, data: parts[0], hora: clock };
+    return { ok: false, reason: "invalid_time" };
+  }
+
+  // Caso 4: "data 25/12/2026 08:00" (retrocompatibilidade)
+  if (parts.length === 3 && parts[0] === "data") {
+    if (!_isValidDateBR(parts[1])) return { ok: false, reason: "invalid_date" };
+    const clock = _normalizeClockToken(parts[2]);
+    if (!clock) return { ok: false, reason: "invalid_time" };
+    return { ok: true, modo: "data", valor: `${parts[1]} ${clock}`, data: parts[1], hora: clock };
+  }
+
+  return { ok: false, reason: "invalid_format" };
+}
+
+// ═══════════════════════════════════════════════════════════
+// 3) PERSISTÊNCIA ATÔMICA EM DISCO (UNIFICADA E RETROCOMPATÍVEL)
+// ═══════════════════════════════════════════════════════════
+
+function _gerarIdCurto(existentes) {
+  const set = new Set((existentes || []).map(String));
+  for (let tries = 0; tries < 200; tries++) {
+    const id = String(Math.floor(Math.random() * 90) + 10);
+    if (!set.has(id)) return id;
+  }
+  return String(Date.now()).slice(-4);
+}
 
 function _normalizeRecord(entry) {
   if (!entry || typeof entry !== "object") return null;
   if (entry.tipo !== "abrir" && entry.tipo !== "fechar") return null;
-  const executeAt = Number(entry.executeAt);
-  if (!Number.isFinite(executeAt) || executeAt <= 0) return null; // Ignora registros legados diario/data
 
-  return {
-    id: entry.tipo,
-    tipo: entry.tipo,
-    durationMs: Number(entry.durationMs) || 0,
-    durationLabel: String(entry.durationLabel || ""),
-    executeAt,
-    createdAt: Number(entry.createdAt) || Date.now(),
-    adm: entry.adm || null,
-    retries: Number(entry.retries) || 0,
-  };
+  // Registro de contagem regressiva (!grupo a/f <tempo>)
+  if (entry.modo === "countdown" || (!entry.modo && Number.isFinite(Number(entry.executeAt)))) {
+    const executeAt = Number(entry.executeAt);
+    if (!Number.isFinite(executeAt) || executeAt <= 0) return null;
+    return {
+      id: `cd_${entry.tipo}`,
+      tipo: entry.tipo,
+      modo: "countdown",
+      durationMs: Number(entry.durationMs) || 0,
+      durationLabel: String(entry.durationLabel || ""),
+      executeAt,
+      createdAt: Number(entry.createdAt) || Date.now(),
+      adm: entry.adm || null,
+      retries: Number(entry.retries) || 0,
+    };
+  }
+
+  // Registro diário ou data específica (!abrirgp / !fechargp)
+  if (entry.modo === "diario" || entry.modo === "data") {
+    const valor = String(entry.valor || "").trim();
+    if (!valor) return null;
+    return {
+      id: String(entry.id || _gerarIdCurto([])),
+      tipo: entry.tipo,
+      modo: entry.modo,
+      valor,
+      adm: entry.adm || null,
+      criadoEm: entry.criadoEm || new Date().toISOString(),
+      _ultimaExec: entry._ultimaExec || null,
+    };
+  }
+
+  return null;
 }
 
 function getHorarios(storePath = _schedulerOpts.storePath || DEFAULT_STORE_PATH) {
@@ -150,16 +273,15 @@ function getHorarios(storePath = _schedulerOpts.storePath || DEFAULT_STORE_PATH)
     for (const gp of parsed) {
       if (!gp || !gp.grupoId || !Array.isArray(gp.horarios)) continue;
       const validos = gp.horarios.map(_normalizeRecord).filter(Boolean);
-      // Garante no máximo 1 registro por tipo ("abrir" / "fechar") por grupo
-      const byTipo = new Map();
+      const cdByTipo = new Map();
+      const others = [];
       for (const h of validos) {
-        byTipo.set(h.tipo, h);
+        if (h.modo === "countdown") cdByTipo.set(h.tipo, h);
+        else others.push(h);
       }
-      if (byTipo.size > 0) {
-        cleaned.push({
-          grupoId: gp.grupoId,
-          horarios: Array.from(byTipo.values()),
-        });
+      const merged = [...others, ...cdByTipo.values()];
+      if (merged.length > 0) {
+        cleaned.push({ grupoId: gp.grupoId, horarios: merged });
       }
     }
     return cleaned;
@@ -170,9 +292,7 @@ function getHorarios(storePath = _schedulerOpts.storePath || DEFAULT_STORE_PATH)
 
 function setHorarios(data, storePath = _schedulerOpts.storePath || DEFAULT_STORE_PATH) {
   const dir = path.dirname(storePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   const payload = JSON.stringify(Array.isArray(data) ? data : [], null, 2) + "\n";
   const tmpPath = `${storePath}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmpPath, payload, "utf-8");
@@ -186,8 +306,8 @@ function setHorarios(data, storePath = _schedulerOpts.storePath || DEFAULT_STORE
   }
 }
 
-function _clearTimer(grupoId, tipo) {
-  const key = _timerKey(grupoId, tipo);
+function _clearCountdownTimer(grupoId, tipo) {
+  const key = _cdTimerKey(grupoId, tipo);
   const existing = _activeTimers.get(key);
   if (existing) {
     clearTimeout(existing.timer);
@@ -195,7 +315,7 @@ function _clearTimer(grupoId, tipo) {
   }
 }
 
-function _removeRecordFromStore(grupoId, tipo, expectedExecuteAt = null, storePath) {
+function _removeCountdownFromStore(grupoId, tipo, expectedExecuteAt = null, storePath) {
   const sp = storePath || _schedulerOpts.storePath || DEFAULT_STORE_PATH;
   const lista = getHorarios(sp);
   const gp = lista.find((g) => g.grupoId === grupoId);
@@ -203,62 +323,46 @@ function _removeRecordFromStore(grupoId, tipo, expectedExecuteAt = null, storePa
 
   const idx = gp.horarios.findIndex(
     (h) =>
+      h.modo === "countdown" &&
       h.tipo === tipo &&
       (expectedExecuteAt === null || h.executeAt === expectedExecuteAt),
   );
   if (idx < 0) return false;
 
   gp.horarios.splice(idx, 1);
-  const filtered = lista.filter((g) => g.horarios.length > 0);
-  setHorarios(filtered, sp);
+  setHorarios(
+    lista.filter((g) => g.horarios.length > 0),
+    sp,
+  );
   return true;
 }
 
 // ═══════════════════════════════════════════════════════════
-// EXECUÇÃO AUTOMÁTICA COM TRATAMENTO DE ERROS E ANTI-DUPLICAÇÃO
+// 4) EXECUÇÃO DE CONTAGEM REGRESSIVA E DE HORÁRIO DIÁRIO
 // ═══════════════════════════════════════════════════════════
 
-function _isPermissionError(err) {
-  const code = String(
-    err?.output?.statusCode ?? err?.statusCode ?? err?.data ?? err?.code ?? "",
-  ).toLowerCase();
-  const msg = String(err?.message || err || "").toLowerCase();
-  return (
-    code === "401" ||
-    code === "403" ||
-    code === "404" ||
-    msg.includes("not-authorized") ||
-    msg.includes("forbidden") ||
-    msg.includes("item-not-found") ||
-    msg.includes("not a participant")
-  );
-}
-
-async function _executeSchedule(grupoId, tipo, expectedExecuteAt, options = {}) {
+async function _executeCountdown(grupoId, tipo, expectedExecuteAt, options = {}) {
   const sp = options.storePath || _schedulerOpts.storePath || DEFAULT_STORE_PATH;
-  const key = _timerKey(grupoId, tipo);
+  const key = _cdTimerKey(grupoId, tipo);
 
   if (_executingKeys.has(key)) return { skipped: true, reason: "already_executing" };
-  _clearTimer(grupoId, tipo);
+  _clearCountdownTimer(grupoId, tipo);
 
-  // Confirma no disco que o agendamento ainda existe e não foi cancelado/substituído
   const lista = getHorarios(sp);
   const gp = lista.find((g) => g.grupoId === grupoId);
-  const record = gp?.horarios.find((h) => h.tipo === tipo);
+  const record = gp?.horarios.find((h) => h.modo === "countdown" && h.tipo === tipo);
   if (!record || (expectedExecuteAt !== null && record.executeAt !== expectedExecuteAt)) {
     return { skipped: true, reason: "cancelled_or_replaced" };
   }
 
-  // Se ainda não chegou a hora (ex: chunk intermediário ou chamada antecipada), reagenda
   const remaining = record.executeAt - Date.now();
   if (remaining > 50) {
-    _armTimer(grupoId, record, sp);
+    _armCountdownTimer(grupoId, record, sp);
     return { skipped: true, reason: "not_due_yet" };
   }
 
   const conn = options.conn || (_schedulerOpts.getConn ? _schedulerOpts.getConn() : global.conn);
   if (!_isConnReady(conn)) {
-    // Conexão indisponível no momento: mantém salvo para o reconciliador executar assim que reconectar
     return { ok: false, deferred: true, reason: "conn_not_ready" };
   }
 
@@ -273,82 +377,123 @@ async function _executeSchedule(grupoId, tipo, expectedExecuteAt, options = {}) 
       settingOk = true;
     } catch (err) {
       lastError = err;
-      const permErr = _isPermissionError(err);
-
-      // Erro temporário de rede/API: permite até 2 novas tentativas curtas (5s) antes de desistir
-      if (!permErr && (record.retries || 0) < 2) {
+      if (!_isPermissionError(err) && (record.retries || 0) < 2) {
         record.retries = (record.retries || 0) + 1;
         record.executeAt = Date.now() + 5000;
         setHorarios(lista, sp);
-        _armTimer(grupoId, record, sp);
+        _armCountdownTimer(grupoId, record, sp);
         console.error(
-          `[HORÁRIOS] Erro temporário ao ${tipo} ${grupoId} (tentativa ${record.retries}/2):`,
+          `[HORÁRIOS] Erro temporário ao ${tipo} ${grupoId} (${record.retries}/2):`,
           err?.message || err,
         );
         return { ok: false, retrying: true, error: err?.message || String(err) };
       }
     }
 
-    // Remove o agendamento do disco após conclusão ou falha definitiva (sem loop infinito)
-    _removeRecordFromStore(grupoId, tipo, record.executeAt, sp);
+    _removeCountdownFromStore(grupoId, tipo, record.executeAt, sp);
 
     if (settingOk) {
       const msgOk =
         tipo === "fechar"
-          ? `🔒 *Grupo fechado automaticamente.*\n> Tempo programado: ${record.durationLabel}`
-          : `🔓 *Grupo aberto automaticamente.*\n> Tempo programado: ${record.durationLabel}`;
-
+          ? `🔒 *Grupo fechado automaticamente.*\n> Temporizador concluído: ${record.durationLabel}`
+          : `🔓 *Grupo aberto automaticamente.*\n> Temporizador concluído: ${record.durationLabel}`;
       if (typeof conn.sendMessage === "function") {
         try {
           await conn.sendMessage(grupoId, { text: msgOk });
-        } catch (sendErr) {
-          console.error(`[HORÁRIOS] Erro ao avisar ${tipo} em ${grupoId}:`, sendErr?.message || sendErr);
-        }
-      }
-      return { ok: true, grupoId, tipo };
-    } else {
-      console.error(
-        `[HORÁRIOS] Falha ao ${tipo} grupo ${grupoId}:`,
-        lastError?.message || lastError,
-      );
-      const msgErr =
-        tipo === "fechar"
-          ? `⚠️ Não foi possível fechar o grupo automaticamente.\n> Verifique se o bot ainda é administrador.`
-          : `⚠️ Não foi possível abrir o grupo automaticamente.\n> Verifique se o bot ainda é administrador.`;
-
-      if (typeof conn.sendMessage === "function") {
-        try {
-          await conn.sendMessage(grupoId, { text: msgErr });
         } catch { }
       }
-      return { ok: false, grupoId, tipo, error: lastError?.message || String(lastError) };
+      return { ok: true, grupoId, tipo, modo: "countdown" };
     }
+
+    console.error(`[HORÁRIOS] Falha ao ${tipo} grupo ${grupoId}:`, lastError?.message || lastError);
+    if (typeof conn.sendMessage === "function") {
+      try {
+        await conn.sendMessage(grupoId, {
+          text:
+            tipo === "fechar"
+              ? `⚠️ Não foi possível fechar o grupo automaticamente.\n> Verifique se o bot ainda é administrador.`
+              : `⚠️ Não foi possível abrir o grupo automaticamente.\n> Verifique se o bot ainda é administrador.`,
+        });
+      } catch { }
+    }
+    return { ok: false, grupoId, tipo, error: lastError?.message || String(lastError) };
   } finally {
     _executingKeys.delete(key);
   }
 }
 
-function _armTimer(grupoId, record, storePath) {
+async function _executeDailyOrDate(grupoId, record, nowMoment, options = {}) {
+  const key = `${grupoId}:sched:${record.id}`;
+  if (_executingKeys.has(key)) return { skipped: true };
+
+  const conn = options.conn || (_schedulerOpts.getConn ? _schedulerOpts.getConn() : global.conn);
+  if (!_isConnReady(conn)) return { ok: false, deferred: true };
+
+  _executingKeys.add(key);
+  try {
+    const setting = record.tipo === "fechar" ? "announcement" : "not_announcement";
+    let settingOk = false;
+    let lastError = null;
+    try {
+      await conn.groupSettingUpdate(grupoId, setting);
+      settingOk = true;
+    } catch (err) {
+      lastError = err;
+    }
+
+    const horaAtual = nowMoment.format("HH:mm");
+    const dataAtual = nowMoment.format("DD/MM/YYYY");
+
+    if (settingOk) {
+      const msgOk =
+        record.tipo === "fechar"
+          ? `🔒 *Grupo fechado automaticamente*\n> 🕐 Horário programado: *${horaAtual}* (${dataAtual})`
+          : `🔓 *Grupo aberto automaticamente*\n> 🕐 Horário programado: *${horaAtual}* (${dataAtual})`;
+      if (typeof conn.sendMessage === "function") {
+        try {
+          await conn.sendMessage(grupoId, { text: msgOk });
+        } catch { }
+      }
+      return { ok: true, grupoId, tipo: record.tipo, modo: record.modo };
+    }
+
+    console.error(
+      `[HORÁRIOS] Falha no horário ${record.id} (${record.tipo}) em ${grupoId}:`,
+      lastError?.message || lastError,
+    );
+    if (typeof conn.sendMessage === "function") {
+      try {
+        await conn.sendMessage(grupoId, {
+          text:
+            record.tipo === "fechar"
+              ? `⚠️ Não foi possível fechar o grupo às *${horaAtual}*.\n> Verifique se o bot ainda é administrador.`
+              : `⚠️ Não foi possível abrir o grupo às *${horaAtual}*.\n> Verifique se o bot ainda é administrador.`,
+        });
+      } catch { }
+    }
+    return { ok: false, grupoId, tipo: record.tipo, error: lastError?.message || String(lastError) };
+  } finally {
+    _executingKeys.delete(key);
+  }
+}
+
+function _armCountdownTimer(grupoId, record, storePath) {
   const sp = storePath || _schedulerOpts.storePath || DEFAULT_STORE_PATH;
-  const key = _timerKey(grupoId, record.tipo);
-  _clearTimer(grupoId, record.tipo);
+  const key = _cdTimerKey(grupoId, record.tipo);
+  _clearCountdownTimer(grupoId, record.tipo);
 
   const delayMs = Math.max(0, record.executeAt - Date.now());
   const chunkMs = Math.min(delayMs, MAX_SAFE_TIMEOUT_MS);
 
   const timer = setTimeout(() => {
     _activeTimers.delete(key);
-    _executeSchedule(grupoId, record.tipo, record.executeAt, { storePath: sp }).catch((err) =>
+    _executeCountdown(grupoId, record.tipo, record.executeAt, { storePath: sp }).catch((err) =>
       console.error(`[HORÁRIOS] Erro no timer ${key}:`, err?.message || err),
     );
   }, chunkMs);
 
-  if (typeof timer.unref === "function") {
-    // Em produção, o socket mantém o processo vivo; unref não impede shutdown limpo
-    // Porém, em testes isolados onde só o timer roda, respeitamos a flag keepRef opcional
-    if (!_schedulerOpts.keepTimersRef) {
-      timer.unref();
-    }
+  if (!_schedulerOpts.keepTimersRef && typeof timer.unref === "function") {
+    timer.unref();
   }
 
   _activeTimers.set(key, {
@@ -360,18 +505,15 @@ function _armTimer(grupoId, record, storePath) {
 }
 
 // ═══════════════════════════════════════════════════════════
-// API PÚBLICA: AGENDAR, SUBSTITUIR, LISTAR E CANCELAR
+// 5) API PÚBLICA (CONTAGEM REGRESSIVA + DIÁRIO + LISTAR/CANCELAR)
 // ═══════════════════════════════════════════════════════════
 
+// Usado por !grupo a <tempo> e !grupo f <tempo>
 function scheduleGroupAction(grupoId, tipo, rawInput, adm = null, options = {}) {
-  if (tipo !== "abrir" && tipo !== "fechar") {
-    return { ok: false, reason: "invalid_type" };
-  }
+  if (tipo !== "abrir" && tipo !== "fechar") return { ok: false, reason: "invalid_type" };
 
   const parsed = parseCountdownInput(rawInput);
-  if (!parsed.ok) {
-    return { ok: false, reason: parsed.reason };
-  }
+  if (!parsed.ok) return { ok: false, reason: parsed.reason };
 
   const sp = options.storePath || _schedulerOpts.storePath || DEFAULT_STORE_PATH;
   const lista = getHorarios(sp);
@@ -382,13 +524,14 @@ function scheduleGroupAction(grupoId, tipo, rawInput, adm = null, options = {}) 
   }
 
   const now = Date.now();
-  const prevIdx = gp.horarios.findIndex((h) => h.tipo === tipo);
+  const prevIdx = gp.horarios.findIndex((h) => h.modo === "countdown" && h.tipo === tipo);
   const replaced = prevIdx >= 0;
   const previous = replaced ? gp.horarios[prevIdx] : null;
 
   const record = {
-    id: tipo,
+    id: `cd_${tipo}`,
     tipo,
+    modo: "countdown",
     durationMs: parsed.ms,
     durationLabel: parsed.label,
     executeAt: now + parsed.ms,
@@ -397,22 +540,52 @@ function scheduleGroupAction(grupoId, tipo, rawInput, adm = null, options = {}) 
     retries: 0,
   };
 
-  if (replaced) {
-    gp.horarios[prevIdx] = record;
-  } else {
-    gp.horarios.push(record);
-  }
+  if (replaced) gp.horarios[prevIdx] = record;
+  else gp.horarios.push(record);
 
   setHorarios(lista, sp);
-  _armTimer(grupoId, record, sp);
+  _armCountdownTimer(grupoId, record, sp);
 
-  return {
-    ok: true,
-    replaced,
-    previous,
-    schedule: record,
-    parsed,
+  return { ok: true, replaced, previous, schedule: record, parsed };
+}
+
+// Usado por !abrirgp <hora> / !fechargp <hora> (diário automático ou data)
+function scheduleDailyAction(grupoId, tipo, rawInput, adm = null, options = {}) {
+  if (tipo !== "abrir" && tipo !== "fechar") return { ok: false, reason: "invalid_type" };
+
+  const parsed = parseDailyScheduleInput(rawInput);
+  if (!parsed.ok) return { ok: false, reason: parsed.reason };
+
+  const sp = options.storePath || _schedulerOpts.storePath || DEFAULT_STORE_PATH;
+  const lista = getHorarios(sp);
+  let gp = lista.find((g) => g.grupoId === grupoId);
+  if (!gp) {
+    gp = { grupoId, horarios: [] };
+    lista.push(gp);
+  }
+
+  const existing = gp.horarios.find(
+    (h) => h.tipo === tipo && h.modo === parsed.modo && h.valor === parsed.valor,
+  );
+  if (existing) {
+    return { ok: true, duplicate: true, schedule: existing, parsed };
+  }
+
+  const id = _gerarIdCurto(gp.horarios.map((h) => h.id));
+  const record = {
+    id,
+    tipo,
+    modo: parsed.modo,
+    valor: parsed.valor,
+    adm: adm || null,
+    criadoEm: new Date().toISOString(),
+    _ultimaExec: null,
   };
+
+  gp.horarios.push(record);
+  setHorarios(lista, sp);
+
+  return { ok: true, duplicate: false, schedule: record, parsed };
 }
 
 function listarHorarios(grupoId, options = {}) {
@@ -421,11 +594,13 @@ function listarHorarios(grupoId, options = {}) {
   const gp = lista.find((g) => g.grupoId === grupoId);
   if (!gp) return [];
   const now = Date.now();
-  return gp.horarios.map((h) => ({
-    ...h,
-    remainingMs: Math.max(0, h.executeAt - now),
-    remainingLabel: formatRemainingTime(Math.max(0, h.executeAt - now)),
-  }));
+  return gp.horarios.map((h) => {
+    if (h.modo === "countdown") {
+      const rem = Math.max(0, h.executeAt - now);
+      return { ...h, remainingMs: rem, remainingLabel: formatRemainingTime(rem) };
+    }
+    return { ...h };
+  });
 }
 
 function removeHorario(grupoId, target, options = {}) {
@@ -436,38 +611,74 @@ function removeHorario(grupoId, target, options = {}) {
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "");
 
-  let tipo = null;
-  if (norm === "abrir" || norm === "abertura" || norm === "abrirgp") {
-    tipo = "abrir";
-  } else if (norm === "fechar" || norm === "fechamento" || norm === "fechargp") {
-    tipo = "fechar";
-  } else if (norm === "todos" || norm === "tudo" || norm === "all") {
-    const count = zerarHorariosGrupo(grupoId, options);
-    return count > 0;
-  } else if (!norm) {
-    // Se não informou qual e existe exatamente 1 agendamento, cancela ele diretamente
-    const current = listarHorarios(grupoId, options);
-    if (current.length === 1) {
-      tipo = current[0].tipo;
-    } else {
-      return false;
-    }
-  } else {
-    // Compatibilidade caso tente passar ID
-    const current = listarHorarios(grupoId, options);
-    const found = current.find((h) => h.id === norm);
-    if (found) tipo = found.tipo;
+  if (norm === "todos" || norm === "tudo" || norm === "all") {
+    return zerarHorariosGrupo(grupoId, options) > 0;
   }
 
-  if (!tipo) return false;
-  _clearTimer(grupoId, tipo);
-  return _removeRecordFromStore(grupoId, tipo, null, sp);
+  const lista = getHorarios(sp);
+  const gp = lista.find((g) => g.grupoId === grupoId);
+  if (!gp || gp.horarios.length === 0) return false;
+
+  if (!norm && gp.horarios.length === 1) {
+    const only = gp.horarios[0];
+    if (only.modo === "countdown") _clearCountdownTimer(grupoId, only.tipo);
+    gp.horarios.splice(0, 1);
+    setHorarios(
+      lista.filter((g) => g.horarios.length > 0),
+      sp,
+    );
+    return true;
+  }
+
+  const byIdIdx = gp.horarios.findIndex((h) => String(h.id).toLowerCase() === norm);
+  if (byIdIdx >= 0) {
+    const item = gp.horarios[byIdIdx];
+    if (item.modo === "countdown") _clearCountdownTimer(grupoId, item.tipo);
+    gp.horarios.splice(byIdIdx, 1);
+    setHorarios(
+      lista.filter((g) => g.horarios.length > 0),
+      sp,
+    );
+    return true;
+  }
+
+  let tipo = null;
+  if (norm === "abrir" || norm === "abertura" || norm === "abrirgp" || norm === "a" || norm === "grupo a") {
+    tipo = "abrir";
+  } else if (norm === "fechar" || norm === "fechamento" || norm === "fechargp" || norm === "f" || norm === "grupo f") {
+    tipo = "fechar";
+  }
+
+  if (tipo) {
+    const cdIdx = gp.horarios.findIndex((h) => h.modo === "countdown" && h.tipo === tipo);
+    if (cdIdx >= 0) {
+      _clearCountdownTimer(grupoId, tipo);
+      gp.horarios.splice(cdIdx, 1);
+      setHorarios(
+        lista.filter((g) => g.horarios.length > 0),
+        sp,
+      );
+      return true;
+    }
+    const matchingType = gp.horarios.filter((h) => h.tipo === tipo);
+    if (matchingType.length === 1) {
+      const idx = gp.horarios.indexOf(matchingType[0]);
+      gp.horarios.splice(idx, 1);
+      setHorarios(
+        lista.filter((g) => g.horarios.length > 0),
+        sp,
+      );
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function zerarHorariosGrupo(grupoId, options = {}) {
   const sp = options.storePath || _schedulerOpts.storePath || DEFAULT_STORE_PATH;
-  _clearTimer(grupoId, "abrir");
-  _clearTimer(grupoId, "fechar");
+  _clearCountdownTimer(grupoId, "abrir");
+  _clearCountdownTimer(grupoId, "fechar");
 
   const lista = getHorarios(sp);
   const gp = lista.find((g) => g.grupoId === grupoId);
@@ -481,15 +692,13 @@ function zerarHorariosGrupo(grupoId, options = {}) {
 
 function zerarTodosHorarios(options = {}) {
   const sp = options.storePath || _schedulerOpts.storePath || DEFAULT_STORE_PATH;
-  for (const { timer } of _activeTimers.values()) {
-    clearTimeout(timer);
-  }
+  for (const { timer } of _activeTimers.values()) clearTimeout(timer);
   _activeTimers.clear();
   setHorarios([], sp);
 }
 
 // ═══════════════════════════════════════════════════════════
-// INICIALIZAÇÃO E RECONCILIAÇÃO APÓS REINICIALIZAÇÃO DO BOT
+// 6) RECONCILIAÇÃO E SCHEDULER UNIFICADO (DIÁRIOS + COUNTDOWNS)
 // ═══════════════════════════════════════════════════════════
 
 async function reconcileSchedulesNow(options = {}) {
@@ -497,42 +706,73 @@ async function reconcileSchedulesNow(options = {}) {
   const lista = getHorarios(sp);
   if (lista.length === 0) return { checked: 0, executed: 0, armed: 0 };
 
-  const now = Date.now();
+  const nowTs = Number(options.nowTs) || Date.now();
+  const agora = moment(nowTs).tz(TIMEZONE);
+  const horaAtual = agora.format("HH:mm");
+  const dataAtual = agora.format("DD/MM/YYYY");
+
   let executed = 0;
   let armed = 0;
   let dirty = false;
 
   for (const gp of lista) {
-    for (const h of [...gp.horarios]) {
-      const key = _timerKey(gp.grupoId, h.tipo);
-      const diff = h.executeAt - now;
+    const removerIds = new Set();
 
-      if (diff <= 0) {
-        // Descarta agendamentos excessivamente antigos (>24h vencidos) para evitar surpresas
-        if (Math.abs(diff) > MAX_EXPIRED_GRACE_MS) {
-          _clearTimer(gp.grupoId, h.tipo);
-          gp.horarios = gp.horarios.filter((x) => x.tipo !== h.tipo);
-          dirty = true;
-          continue;
+    for (const h of [...gp.horarios]) {
+      if (h.modo === "countdown") {
+        const key = _cdTimerKey(gp.grupoId, h.tipo);
+        const diff = h.executeAt - nowTs;
+        if (diff <= 0) {
+          if (Math.abs(diff) > MAX_EXPIRED_GRACE_MS) {
+            _clearCountdownTimer(gp.grupoId, h.tipo);
+            removerIds.add(h.id);
+            dirty = true;
+            continue;
+          }
+          const res = await _executeCountdown(gp.grupoId, h.tipo, h.executeAt, {
+            storePath: sp,
+            conn: options.conn,
+          });
+          if (res?.ok) executed++;
+        } else {
+          const existing = _activeTimers.get(key);
+          if (!existing || existing.executeAt !== h.executeAt) {
+            _armCountdownTimer(gp.grupoId, h, sp);
+            armed++;
+          }
         }
-        const res = await _executeSchedule(gp.grupoId, h.tipo, h.executeAt, {
-          storePath: sp,
-          conn: options.conn,
-        });
-        if (res?.ok) executed++;
-      } else {
-        const existing = _activeTimers.get(key);
-        if (!existing || existing.executeAt !== h.executeAt) {
-          _armTimer(gp.grupoId, h, sp);
-          armed++;
+      } else if (h.modo === "diario") {
+        if (h.valor === horaAtual && h._ultimaExec !== dataAtual) {
+          h._ultimaExec = dataAtual;
+          dirty = true;
+          const res = await _executeDailyOrDate(gp.grupoId, h, agora, { conn: options.conn });
+          if (res?.deferred) {
+            h._ultimaExec = null;
+          } else if (res?.ok) {
+            executed++;
+          }
+        }
+      } else if (h.modo === "data") {
+        const [dtPart, hrPart] = String(h.valor || "").split(" ");
+        if (dtPart === dataAtual && hrPart === horaAtual) {
+          const res = await _executeDailyOrDate(gp.grupoId, h, agora, { conn: options.conn });
+          if (!res?.deferred) {
+            removerIds.add(h.id);
+            dirty = true;
+            if (res?.ok) executed++;
+          }
         }
       }
+    }
+
+    if (removerIds.size > 0) {
+      gp.horarios = gp.horarios.filter((x) => !removerIds.has(x.id));
     }
   }
 
   if (dirty) {
-    const cleaned = lista.filter((g) => g.horarios.length > 0);
-    setHorarios(cleaned, sp);
+    const refreshed = lista.filter((g) => g.horarios.length > 0);
+    setHorarios(refreshed, sp);
   }
 
   return { checked: lista.length, executed, armed };
@@ -553,18 +793,16 @@ function initHorariosScheduler(options = {}) {
   );
   const startupDelayMs = Math.max(0, Number(options.startupDelayMs ?? 2000));
 
-  // Rearma todos os agendamentos futuros imediatamente ao subir o bot
   const bootList = getHorarios(_schedulerOpts.storePath);
   const now = Date.now();
   for (const gp of bootList) {
     for (const h of gp.horarios) {
-      if (h.executeAt > now) {
-        _armTimer(gp.grupoId, h, _schedulerOpts.storePath);
+      if (h.modo === "countdown" && h.executeAt > now) {
+        _armCountdownTimer(gp.grupoId, h, _schedulerOpts.storePath);
       }
     }
   }
 
-  // Reconciliação inicial curta (executa qualquer agendamento que venceu durante o restart)
   _startupTimer = setTimeout(() => {
     _startupTimer = null;
     reconcileSchedulesNow({ storePath: _schedulerOpts.storePath }).catch((e) =>
@@ -575,7 +813,6 @@ function initHorariosScheduler(options = {}) {
     _startupTimer.unref();
   }
 
-  // Reconciliação periódica leve (recuperação caso a conexão caia na hora exata)
   _reconcileTimer = setInterval(() => {
     reconcileSchedulesNow({ storePath: _schedulerOpts.storePath }).catch((e) =>
       console.error("[HORÁRIOS] Erro na reconciliação:", e?.message || e),
@@ -597,9 +834,7 @@ function stopHorariosScheduler() {
     clearInterval(_reconcileTimer);
     _reconcileTimer = null;
   }
-  for (const { timer } of _activeTimers.values()) {
-    clearTimeout(timer);
-  }
+  for (const { timer } of _activeTimers.values()) clearTimeout(timer);
   _activeTimers.clear();
   _executingKeys.clear();
 }
@@ -616,10 +851,12 @@ function _resetInternalStateForTests() {
 module.exports = {
   DEFAULT_STORE_PATH,
   parseCountdownInput,
+  parseDailyScheduleInput,
   formatRemainingTime,
   getHorarios,
   setHorarios,
   scheduleGroupAction,
+  scheduleDailyAction,
   listarHorarios,
   removeHorario,
   zerarHorariosGrupo,

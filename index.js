@@ -286,14 +286,15 @@ const {
 } = require("./dados/org/funcoes/aluguel_states.js");
 // ══════════════════════════════════════════════
 
-// ═══════ HORÁRIOS DE ABERTURA/FECHAMENTO (CONTAGEM REGRESSIVA) ═══════
+// ═══════ HORÁRIOS DE ABERTURA/FECHAMENTO (DIÁRIO + CONTAGEM REGRESSIVA) ═══════
 const {
   scheduleGroupAction,
+  scheduleDailyAction,
   removeHorario,
   listarHorarios,
   zerarHorariosGrupo,
 } = require("./dados/org/funcoes/horarios_grupo.js");
-// ═════════════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════════
 
 // ═══════ SISTEMA DE AVISOS AUTOMÁTICOS ═══════
 const path = require("path");
@@ -981,9 +982,10 @@ function getNovidadesBroadcastText(customHeader = "", pfx = "!") {
     "",
     ...item("🤖", "Autoaceitar Silencioso", "Aprova entradas por ordem de chegada (5 a 60s), sem boas-vindas.", c("autoaceitar") + "  ·  " + c("infoaceitar")),
     ...item("👥", "Aceitar & Recusar Corrigidos", "Fila segura para aprovar ou recusar muitos pedidos sem falhar.", c("aceitar") + "  ·  " + c("recusar")),
-    ...item("⏰", "Abrir & Fechar Simplificados", "Basta informar o tempo (ex: 15s, 15m ou 2h).", c("abrirgp") + "  ·  " + c("fechargp")),
-    ...item("🔇", "Silenciamento Reforçado", "Apaga qualquer mídia em sequência e bloqueia comandos do mutado.", c("silenciar") + "  ·  " + c("dessilenciar")),
-    ...item("🛡️", "Anti-Spam Aprimorado", "Intervalo de 12s por membro (30s em menus/play) e menos poluição.", c("antispam") + "  ·  " + c("infospam")),
+    ...item("⏰", "Abrir & Fechar Diário", "Programa horário diário automático todo dia (ex: 05:00 / 00:00).", c("abrirgp") + "  ·  " + c("fechargp") + "  ·  " + c("infoabrirgp")),
+    ...item("⏳", "Grupo A/F com Temporizador", "Abre ou fecha na hora ou por tempo (15s, 5m, 12h).", c("grupo a") + "  ·  " + c("grupo f") + "  ·  " + c("infogrupoa") + "  ·  " + c("infogrupof")),
+    ...item("🔇", "Silenciamento Reforçado", "Apaga qualquer mídia em sequência e bloqueia comandos do mutado.", c("mute") + "  ·  " + c("desmute")),
+    ...item("🛡️", "Anti-Spam & Anti-Flood Personalizável", "Padrão 12s ou tempo definido pelo ADM (5s, 15s, 1m) com Anti-Flood junto.", c("antispam") + "  ·  " + c("infoantispam")),
     sep,
     "⚡  *ESTABILIDADE & PROTEÇÃO*",
     sep,
@@ -7341,76 +7343,126 @@ Aqui é jogo rápido:
           }
           break;
 
-        case "grupo":
-          {
-            if (Os_Returns(true, true, true).true)
-              return reply(Os_Returns(true, true, true).txt);
-            if (args[0] === "a") {
+        case "grupo": {
+          if (Os_Returns(true, true, true).true)
+            return reply(Os_Returns(true, true, true).txt);
+
+          const _gpSub = String(args[0] || "").trim().toLowerCase();
+          const _gpTempo = args.slice(1).join(" ").trim();
+
+          if (_gpSub === "a" || _gpSub === "abrir") {
+            if (!_gpTempo) {
               reply(
                 TEXTOS_GERAL?.MENSAGEM_GRUPO_ABRIU
                   ? TEXTOS_GERAL?.MENSAGEM_GRUPO_ABRIU
                   : `🚨>𝗚𝗥𝗨𝗣𝗢 𝗔𝗕𝗘𝗥𝗧𝗢<🚨\n𝘽𝙤𝙧𝙖 𝙛𝙤𝙛𝙤𝙘𝙖𝙧 𝙜𝙖𝙡𝙚𝙧𝙖 𝙛𝙖𝙡𝙖𝙧 𝙙𝙖 𝙫𝙞𝙙𝙖 𝙙𝙤𝙨 𝙫𝙞𝙯𝙞𝙣𝙝𝙤𝙨😏`,
               );
               conn.groupSettingUpdate(from, "not_announcement");
-            } else if (args[0] === "f") {
+              break;
+            }
+            const _gaRes = scheduleGroupAction(from, "abrir", _gpTempo, sender);
+            if (!_gaRes.ok) {
+              return reply(
+                `❌ Tempo inválido.\n> Use: \`${prefix}grupo a 15s\`, \`${prefix}grupo a 5m\` ou \`${prefix}grupo a 12h\`\n> Guia: \`${prefix}infogrupoa\``,
+              );
+            }
+            return reply(
+              _gaRes.replaced
+                ? `🔓 *Abertura atualizada para ${_gaRes.schedule.durationLabel}.*\n> Temporizador anterior substituído · Cancelar: \`${prefix}delhorario abrir\``
+                : `🔓 *Grupo será aberto em ${_gaRes.schedule.durationLabel}.*\n> Cancelar: \`${prefix}delhorario abrir\``,
+            );
+          }
+
+          if (_gpSub === "f" || _gpSub === "fechar") {
+            if (!_gpTempo) {
               reply(
                 TEXTOS_GERAL?.MENSAGEM_GRUPO_FECHOU
                   ? TEXTOS_GERAL?.MENSAGEM_GRUPO_FECHOU
                   : `❌𝗚𝗥𝗨𝗣𝗢 𝗙𝗘𝗖𝗛𝗔𝗗𝗢❌\n𝙋𝙤𝙧 𝙝𝙤𝙟𝙚 𝙗𝙖𝙨𝙩𝙖, 𝙨𝙚𝙪𝙨 𝙛𝙤𝙛𝙤𝙦𝙪𝙚𝙞𝙧𝙤𝙨 𝙫𝙖̃𝙤 𝙙𝙤𝙧𝙢𝙞𝙧 𝙖𝙩𝙚́ 𝙖𝙢𝙖𝙣𝙝𝙖̃🥱`,
               );
               conn.groupSettingUpdate(from, "announcement");
+              break;
             }
-          }
-          break;
-
-        // ═══ SISTEMA DE ABERTURA E FECHAMENTO (CONTAGEM REGRESSIVA) ═══
-        case "fechargp": {
-          if (!isGroup) return reply(Res_SoGrupo);
-          if (Os_Returns(true, true, true).true)
-            return reply(Os_Returns(true, true, true).txt);
-
-          if (!q.trim()) {
+            const _gfRes = scheduleGroupAction(from, "fechar", _gpTempo, sender);
+            if (!_gfRes.ok) {
+              return reply(
+                `❌ Tempo inválido.\n> Use: \`${prefix}grupo f 15s\`, \`${prefix}grupo f 5m\` ou \`${prefix}grupo f 12h\`\n> Guia: \`${prefix}infogrupof\``,
+              );
+            }
             return reply(
-              `🔒 *Fechar grupo*\n> Use: \`${prefix}fechargp 15s\` · \`${prefix}fechargp 15m\` · \`${prefix}fechargp 2h\``,
-            );
-          }
-
-          const _fcRes = scheduleGroupAction(from, "fechar", q, sender);
-          if (!_fcRes.ok) {
-            return reply(
-              `❌ Tempo inválido.\n> Informe apenas tempo e unidade: \`${prefix}fechargp 15s\`, \`${prefix}fechargp 15m\` ou \`${prefix}fechargp 2h\``,
+              _gfRes.replaced
+                ? `🔒 *Fechamento atualizado para ${_gfRes.schedule.durationLabel}.*\n> Temporizador anterior substituído · Cancelar: \`${prefix}delhorario fechar\``
+                : `🔒 *Grupo será fechado em ${_gfRes.schedule.durationLabel}.*\n> Cancelar: \`${prefix}delhorario fechar\``,
             );
           }
 
           return reply(
-            _fcRes.replaced
-              ? `🔒 *Fechamento atualizado para ${_fcRes.schedule.durationLabel}.*\n> Agendamento anterior substituído.`
-              : `🔒 *Fechamento agendado para ${_fcRes.schedule.durationLabel}.*`,
+            `⚙️ *Controle rápido do grupo*\n> Agora: \`${prefix}grupo a\` (abrir) · \`${prefix}grupo f\` (fechar)\n> Com tempo: \`${prefix}grupo a 15s\` · \`${prefix}grupo f 5m\` · \`${prefix}grupo a 12h\`\n> Tutoriais: \`${prefix}infogrupoa\` · \`${prefix}infogrupof\``,
           );
         }
 
-        case "abrirgp": {
+        // ═══ SISTEMA DE HORÁRIOS DIÁRIOS AUTOMÁTICOS (!abrirgp / !fechargp) ═══
+        case "fechargp":
+        case "fechargpdiario": {
           if (!isGroup) return reply(Res_SoGrupo);
           if (Os_Returns(true, true, true).true)
             return reply(Os_Returns(true, true, true).txt);
 
           if (!q.trim()) {
             return reply(
-              `🔓 *Abrir grupo*\n> Use: \`${prefix}abrirgp 15s\` · \`${prefix}abrirgp 15m\` · \`${prefix}abrirgp 2h\``,
+              `🔒 *Fechamento automático diário*\n> Use: \`${prefix}fechargp 00:00\` ou \`${prefix}fechargp diario 23:30\`\n> Tutorial: \`${prefix}infofechargp\` · Temporizador rápido: \`${prefix}grupo f 5m\``,
             );
           }
 
-          const _abRes = scheduleGroupAction(from, "abrir", q, sender);
-          if (!_abRes.ok) {
+          const _fcRes = scheduleDailyAction(from, "fechar", q, sender);
+          if (!_fcRes.ok) {
             return reply(
-              `❌ Tempo inválido.\n> Informe apenas tempo e unidade: \`${prefix}abrirgp 15s\`, \`${prefix}abrirgp 15m\` ou \`${prefix}abrirgp 2h\``,
+              `❌ Horário inválido.\n> Use: \`${prefix}fechargp 00:00\` ou \`${prefix}fechargp diario 23:30\` _(fuso Brasília)_\n> Para contar segundos/minutos/horas, use \`${prefix}grupo f 15m\`.`,
             );
           }
+
+          const _fcItem = _fcRes.schedule;
+          const _fcModoTxt =
+            _fcItem.modo === "diario"
+              ? `Diário (todo dia às *${_fcItem.valor}*)`
+              : `Data única (*${_fcItem.valor}*)`;
 
           return reply(
-            _abRes.replaced
-              ? `🔓 *Abertura atualizada para ${_abRes.schedule.durationLabel}.*\n> Agendamento anterior substituído.`
-              : `🔓 *Abertura agendada para ${_abRes.schedule.durationLabel}.*`,
+            _fcRes.duplicate
+              ? `ℹ️ Fechamento já programado: ${_fcModoTxt}\n> 🆔 ID: *${_fcItem.id}* · Remover: \`${prefix}delhorario ${_fcItem.id}\``
+              : `🔒 *Fechamento programado!*\n> ⏰ ${_fcModoTxt} _(Brasília)_\n> 🆔 ID: *${_fcItem.id}* · Ver: \`${prefix}listahorarios\` · Remover: \`${prefix}delhorario ${_fcItem.id}\``,
+          );
+        }
+
+        case "abrirgp":
+        case "abrirgpdiario": {
+          if (!isGroup) return reply(Res_SoGrupo);
+          if (Os_Returns(true, true, true).true)
+            return reply(Os_Returns(true, true, true).txt);
+
+          if (!q.trim()) {
+            return reply(
+              `🔓 *Abertura automática diária*\n> Use: \`${prefix}abrirgp 05:00\` ou \`${prefix}abrirgp diario 08:00\`\n> Tutorial: \`${prefix}infoabrirgp\` · Temporizador rápido: \`${prefix}grupo a 5m\``,
+            );
+          }
+
+          const _abRes = scheduleDailyAction(from, "abrir", q, sender);
+          if (!_abRes.ok) {
+            return reply(
+              `❌ Horário inválido.\n> Use: \`${prefix}abrirgp 05:00\` ou \`${prefix}abrirgp diario 08:00\` _(fuso Brasília)_\n> Para contar segundos/minutos/horas, use \`${prefix}grupo a 15m\`.`,
+            );
+          }
+
+          const _abItem = _abRes.schedule;
+          const _abModoTxt =
+            _abItem.modo === "diario"
+              ? `Diário (todo dia às *${_abItem.valor}*)`
+              : `Data única (*${_abItem.valor}*)`;
+
+          return reply(
+            _abRes.duplicate
+              ? `ℹ️ Abertura já programada: ${_abModoTxt}\n> 🆔 ID: *${_abItem.id}* · Remover: \`${prefix}delhorario ${_abItem.id}\``
+              : `🔓 *Abertura programada!*\n> ⏰ ${_abModoTxt} _(Brasília)_\n> 🆔 ID: *${_abItem.id}* · Ver: \`${prefix}listahorarios\` · Remover: \`${prefix}delhorario ${_abItem.id}\``,
           );
         }
 
@@ -7425,19 +7477,35 @@ Aqui é jogo rápido:
           const _vhList = listarHorarios(from);
           if (!_vhList || _vhList.length === 0) {
             return reply(
-              `⏳ *Nenhum agendamento ativo.*\n> Use \`${prefix}abrirgp 15m\` ou \`${prefix}fechargp 2h\`.`,
+              `📅 *Nenhum horário programado.*\n> Diário: \`${prefix}abrirgp 05:00\` · \`${prefix}fechargp 00:00\`\n> Temporizador: \`${prefix}grupo a 15m\` · \`${prefix}grupo f 12h\``,
             );
           }
 
-          const _linhas = _vhList.map((h) =>
-            h.tipo === "abrir"
-              ? `🔓 *Abrir:* em *${h.remainingLabel}*`
-              : `🔒 *Fechar:* em *${h.remainingLabel}*`,
-          );
+          const _diarios = _vhList.filter((h) => h.modo === "diario" || h.modo === "data");
+          const _countdowns = _vhList.filter((h) => h.modo === "countdown");
+          const _partes = [`📅 *Horários ativos do grupo*`];
 
-          return reply(
-            `⏳ *Agendamentos ativos*\n\n${_linhas.join("\n")}\n\n> Cancelar: \`${prefix}delhorario abrir\` · \`${prefix}delhorario fechar\` · \`${prefix}zerarhorarios\``,
+          if (_diarios.length > 0) {
+            _partes.push(`\n🔄 *Automático (Brasília):*`);
+            for (const h of _diarios) {
+              const ic = h.tipo === "abrir" ? "🔓 Abrir" : "🔒 Fechar";
+              const tag = h.modo === "diario" ? "diário" : "única";
+              _partes.push(`> ${ic}: *${h.valor}* _(${tag})_ · ID: *${h.id}*`);
+            }
+          }
+
+          if (_countdowns.length > 0) {
+            _partes.push(`\n⏳ *Temporizador (\`${prefix}grupo a/f\`):*`);
+            for (const h of _countdowns) {
+              const ic = h.tipo === "abrir" ? "🔓 Abrir" : "🔒 Fechar";
+              _partes.push(`> ${ic} em *${h.remainingLabel}*`);
+            }
+          }
+
+          _partes.push(
+            `\n> 🗑️ Remover: \`${prefix}delhorario <ID>\` · \`${prefix}delhorario abrir\` · \`${prefix}zerarhorarios\``,
           );
+          return reply(_partes.join("\n"));
         }
 
         case "zerarhorarios":
@@ -7449,8 +7517,8 @@ Aqui é jogo rápido:
           const _qtdCancel = zerarHorariosGrupo(from);
           return reply(
             _qtdCancel > 0
-              ? `✅ *Agendamentos cancelados* (${_qtdCancel}).`
-              : `ℹ️ Não há agendamentos ativos neste grupo.`,
+              ? `✅ *Todos os horários foram removidos* (${_qtdCancel}).`
+              : `ℹ️ Não há horários programados neste grupo.`,
           );
         }
 
@@ -7464,32 +7532,80 @@ Aqui é jogo rápido:
           const _delAlvo = q.trim();
           const _ativosDel = listarHorarios(from);
           if (_ativosDel.length === 0) {
-            return reply(`ℹ️ Não há agendamentos ativos para cancelar.`);
+            return reply(`ℹ️ Não há horários ativos para remover.`);
           }
 
           if (!_delAlvo && _ativosDel.length > 1) {
             return reply(
-              `❓ Informe qual cancelar: \`${prefix}delhorario abrir\`, \`${prefix}delhorario fechar\` ou \`${prefix}zerarhorarios\`.`,
+              `❓ Informe o ID ou ação: \`${prefix}delhorario <ID>\`, \`${prefix}delhorario abrir\`, \`${prefix}delhorario fechar\` ou \`${prefix}zerarhorarios\`.\n> Veja os IDs em \`${prefix}listahorarios\`.`,
             );
           }
 
           const _delOk = removeHorario(from, _delAlvo);
           return reply(
             _delOk
-              ? `✅ *Agendamento cancelado com sucesso.*`
-              : `❌ Agendamento não encontrado. Use \`${prefix}delhorario abrir\` ou \`${prefix}delhorario fechar\`.`,
-          );
-        }
-
-        case "infofechargp": {
-          return reply(
-            `🔒 *Fechar grupo automático*\n\n> Informe apenas o tempo e a unidade:\n• \`${prefix}fechargp 30s\` (30 segundos)\n• \`${prefix}fechargp 15m\` (15 minutos)\n• \`${prefix}fechargp 2h\` (2 horas)\n\n> Ver ativos: \`${prefix}listahorarios\` · Cancelar: \`${prefix}delhorario fechar\``,
+              ? `✅ *Horário removido com sucesso.*`
+              : `❌ Horário não encontrado. Use \`${prefix}listahorarios\` para ver os IDs ativos.`,
           );
         }
 
         case "infoabrirgp": {
           return reply(
-            `🔓 *Abrir grupo automático*\n\n> Informe apenas o tempo e a unidade:\n• \`${prefix}abrirgp 30s\` (30 segundos)\n• \`${prefix}abrirgp 15m\` (15 minutos)\n• \`${prefix}abrirgp 2h\` (2 horas)\n\n> Ver ativos: \`${prefix}listahorarios\` · Cancelar: \`${prefix}delhorario abrir\``,
+            `🔓 *Guia — Abrir Grupo Automático (Diário)*\n\n` +
+            `Programa a abertura automática do grupo todos os dias no horário escolhido _(Brasília UTC-3)_.\n\n` +
+            `*Como usar (somente ADMs):*\n` +
+            `> • \`${prefix}abrirgp 05:00\` — abre todo dia às 05:00\n` +
+            `> • \`${prefix}abrirgp diario 08:00\` — mesmo efeito\n` +
+            `> • \`${prefix}fechargp 00:00\` — fecha todo dia às 00:00\n\n` +
+            `*Gerenciar horários:*\n` +
+            `> • \`${prefix}listahorarios\` — lista horários e IDs\n` +
+            `> • \`${prefix}delhorario <ID>\` — remove um horário\n` +
+            `> • \`${prefix}zerarhorarios\` — limpa todos do grupo\n\n` +
+            `> ⏳ Quer abrir após X segundos, minutos ou horas? Use \`${prefix}grupo a <tempo>\` (veja \`${prefix}infogrupoa\`).`,
+          );
+        }
+
+        case "infofechargp": {
+          return reply(
+            `🔒 *Guia — Fechar Grupo Automático (Diário)*\n\n` +
+            `Programa o fechamento automático do grupo todos os dias no horário escolhido _(Brasília UTC-3)_.\n\n` +
+            `*Como usar (somente ADMs):*\n` +
+            `> • \`${prefix}fechargp 00:00\` — fecha todo dia à meia-noite\n` +
+            `> • \`${prefix}fechargp diario 23:30\` — mesmo efeito\n` +
+            `> • \`${prefix}abrirgp 05:00\` — abre todo dia às 05:00\n\n` +
+            `*Gerenciar horários:*\n` +
+            `> • \`${prefix}listahorarios\` — lista horários e IDs\n` +
+            `> • \`${prefix}delhorario <ID>\` — remove um horário\n` +
+            `> • \`${prefix}zerarhorarios\` — limpa todos do grupo\n\n` +
+            `> ⏳ Quer fechar após X segundos, minutos ou horas? Use \`${prefix}grupo f <tempo>\` (veja \`${prefix}infogrupof\`).`,
+          );
+        }
+
+        case "infogrupoa": {
+          return reply(
+            `🔓 *Guia — Comando \`${prefix}grupo a\`*\n\n` +
+            `Abre o grupo na hora ou inicia uma contagem regressiva automática _(somente ADMs)_.\n\n` +
+            `*Exemplos:*\n` +
+            `> • \`${prefix}grupo a\` — abre o grupo agora\n` +
+            `> • \`${prefix}grupo a 15s\` — abre em 15 segundos\n` +
+            `> • \`${prefix}grupo a 5m\` — abre em 5 minutos\n` +
+            `> • \`${prefix}grupo a 12h\` — abre em 12 horas\n\n` +
+            `> • Ver ativos: \`${prefix}listahorarios\` · Cancelar: \`${prefix}delhorario abrir\`\n` +
+            `> 🔄 Para abrir todo dia em horário fixo, use \`${prefix}abrirgp 05:00\` (\`${prefix}infoabrirgp\`).`,
+          );
+        }
+
+        case "infogrupof": {
+          return reply(
+            `🔒 *Guia — Comando \`${prefix}grupo f\`*\n\n` +
+            `Fecha o grupo na hora ou inicia uma contagem regressiva automática _(somente ADMs)_.\n\n` +
+            `*Exemplos:*\n` +
+            `> • \`${prefix}grupo f\` — fecha o grupo agora\n` +
+            `> • \`${prefix}grupo f 15s\` — fecha em 15 segundos\n` +
+            `> • \`${prefix}grupo f 5m\` — fecha em 5 minutos\n` +
+            `> • \`${prefix}grupo f 12h\` — fecha em 12 horas\n\n` +
+            `> • Ver ativos: \`${prefix}listahorarios\` · Cancelar: \`${prefix}delhorario fechar\`\n` +
+            `> 🔄 Para fechar todo dia em horário fixo, use \`${prefix}fechargp 00:00\` (\`${prefix}infofechargp\`).`,
           );
         }
 
