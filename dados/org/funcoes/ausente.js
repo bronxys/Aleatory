@@ -12,7 +12,7 @@ const DEFAULT_ACTIVITY_FILE = path.resolve(
   "ultima_atividade.json",
 );
 const TIMEZONE = "America/Sao_Paulo";
-const REPLY_COOLDOWN_MS = 12000; // Evita flood se vários responderem o ausente no mesmo segundo
+const REPLY_COOLDOWN_MS = 60 * 1000; // 1 minuto por membro ausente/grupo para impedir flood de marcações repetidas
 const ACTIVITY_FLUSH_MS = 45000;
 const ACTIVITY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // Descarta registros > 7 dias sem falar
 const MAX_ACTIVITY_KEYS_PER_GROUP = 3200; // Suporta folgado grupos de 1024+ membros (PN + LID)
@@ -468,6 +468,12 @@ function removeMemberAusente(groupId, params = {}, options = {}) {
   const removed = list[idx];
   list.splice(idx, 1);
   saveGroupAusentes(groupId, list, options);
+
+  // Limpa eventual cooldown pendente do membro que acabou de voltar
+  const cdDigits = extractDigits(removed?.id) || removed?.id;
+  if (cdDigits) _replyCooldown.delete(`${groupId}:${cdDigits}`);
+  if (removed?.id) _replyCooldown.delete(`${groupId}:${removed.id}`);
+
   return { ok: true, removed };
 }
 
@@ -528,11 +534,19 @@ function findMentionedAusentes(groupId, params = {}, options = {}) {
   const cooldownMs = options.cooldownMs ?? REPLY_COOLDOWN_MS;
   const matched = [];
 
+  // Limpeza leve de entradas antigas de cooldown para manter RAM baixa em grupos grandes
+  if (_replyCooldown.size > 2000) {
+    for (const [k, ts] of _replyCooldown.entries()) {
+      if (now - ts >= cooldownMs) _replyCooldown.delete(k);
+    }
+  }
+
   for (const item of hitEntries) {
     const itemTokens = collectIdentityTokens([item.id, ...(item.aliases || [])], null);
     if (_tokensOverlap(senderTokens, itemTokens)) continue;
 
-    const cdKey = `${groupId}:${item.id}`;
+    const cdId = extractDigits(item.id) || item.id;
+    const cdKey = `${groupId}:${cdId}`;
     const lastSent = _replyCooldown.get(cdKey) || 0;
     if (!bypassCooldown && now - lastSent < cooldownMs) continue;
     _replyCooldown.set(cdKey, now);
@@ -626,12 +640,24 @@ function getMemberGroupStats(countMessageList, groupId, candidates, groupMembers
 // FORMATAÇÃO DAS MENSAGENS (ESTILO `>` CLEAN DO WHATSAPP)
 // ═══════════════════════════════════════════════════════════
 
+function _safeMentionTag(mentionTag, entry = null) {
+  const raw = typeof mentionTag === "string" ? mentionTag.trim() : "";
+  if (raw && raw !== "undefined" && raw !== "@undefined") {
+    return raw.startsWith("@") ? raw : `@${raw}`;
+  }
+  const fallbackDigits = extractDigits(entry?.id);
+  if (fallbackDigits) return `@${fallbackDigits}`;
+  return entry?.name ? String(entry.name).trim() : "Membro";
+}
+
 function buildAusenteActivatedMessage({ mentionTag, entry, stats = null, updated = false, prefix = "!" }) {
+  const safeTag = _safeMentionTag(mentionTag, entry);
   const lastFmt = formatDateTimeBR(entry.lastMsgTs || entry.sinceTs);
   const lastLine = lastFmt ? lastFmt.full : "Agora mesmo";
+  // Mantém espaço antes e depois do @tag (nunca `*@tag`), garantindo marcação azul clicável no iOS/Android/Web
   const titulo = updated
-    ? `🌙 *Ausência atualizada* — ${mentionTag}`
-    : `🌙 *${mentionTag} está ausente*`;
+    ? `🌙 *Ausência atualizada* — ${safeTag}`
+    : `🌙 ${safeTag} *está ausente*`;
 
   const lines = [
     titulo,
@@ -651,12 +677,13 @@ function buildAusenteActivatedMessage({ mentionTag, entry, stats = null, updated
 }
 
 function buildAusenteNoticeMessage({ mentionTag, entry, stats = null, now = Date.now() }) {
+  const safeTag = _safeMentionTag(mentionTag, entry);
   const elapsed = entry.sinceTs ? formatDurationShort(now - Number(entry.sinceTs)) : "agora mesmo";
   const lastFmt = formatDateTimeBR(entry.effectiveLastTs || entry.lastMsgTs || entry.sinceTs);
   const lastLine = lastFmt ? lastFmt.full : "Sem registro";
 
   const lines = [
-    `🌙 *${mentionTag} está ausente*`,
+    `🌙 ${safeTag} *está ausente*`,
     `💬 _${entry.msg}_`,
     ``,
     `> ⏳ Ausente há: *${elapsed}*`,
@@ -673,9 +700,10 @@ function buildAusenteNoticeMessage({ mentionTag, entry, stats = null, now = Date
 }
 
 function buildVolteiMessage({ mentionTag, removed, now = Date.now() }) {
+  const safeTag = _safeMentionTag(mentionTag, removed);
   const elapsed = removed?.sinceTs ? formatDurationShort(now - Number(removed.sinceTs)) : null;
   const lines = [
-    `🟢 *Bem-vindo(a) de volta, ${mentionTag}!*`,
+    `🟢 *Bem-vindo(a) de volta,* ${safeTag}!`,
     ``,
     `> ✅ Status: Online no grupo`,
   ];
@@ -711,6 +739,7 @@ function _resetInternalStateForTests() {
 module.exports = {
   DEFAULT_GROUPS_DIR,
   DEFAULT_ACTIVITY_FILE,
+  REPLY_COOLDOWN_MS,
   extractDigits,
   normalizeJid,
   collectIdentityTokens,

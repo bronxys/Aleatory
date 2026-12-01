@@ -878,6 +878,7 @@ function resolveMentionForMember(rawOrEntry, participants, extraPnJid = null) {
       const pnJid = `${pnNum}@s.whatsapp.net`;
       return {
         display: pnNum,
+        tag: `@${pnNum}`,
         mentionJid: pnJid,
         removeJid: member?.id || pnJid,
         phoneNumber: pnJid,
@@ -901,6 +902,7 @@ function resolveMentionForMember(rawOrEntry, participants, extraPnJid = null) {
     const lidNum = extractNumber(lidJid).replace(/\D/g, "") || rawNum;
     return {
       display: lidNum,
+      tag: lidNum ? `@${lidNum}` : "",
       mentionJid: lidJid.includes("@") ? lidJid : `${lidNum}@lid`,
       removeJid: member?.id || (lidJid.includes("@") ? lidJid : `${lidNum}@lid`),
       phoneNumber: null,
@@ -909,9 +911,11 @@ function resolveMentionForMember(rawOrEntry, participants, extraPnJid = null) {
   }
 
   // 3) Fallback número simples (<= 13 dígitos sem domínio)
+  const fallbackDisplay = rawNum || extractNumber(rawStr);
   const fallbackJid = rawNum ? `${rawNum}@s.whatsapp.net` : rawStr;
   return {
-    display: rawNum || extractNumber(rawStr),
+    display: fallbackDisplay,
+    tag: fallbackDisplay ? `@${fallbackDisplay}` : "",
     mentionJid: fallbackJid,
     removeJid: member?.id || fallbackJid,
     phoneNumber: rawNum ? fallbackJid : null,
@@ -1007,6 +1011,11 @@ function getNovidadesBroadcastText(customHeader = "", pfx = "!") {
     ...item("🚦", "Anti-Várzea ao Vivo (Separado)", "Sistema independente: detecta vários membros mandando msgs/figurinhas no mesmo segundo (padrão 5+), fecha o grupo com aviso divertido sem marcar todos e reabre em 30s — sem aplicar ADV.", c("antivarzea") + "  ·  " + c("infoantivarzea")),
     ...item("🤬", "Anti-Palavrão com Advertência", "Quando ativo, apaga mensagens com palavras proibidas e aplica advertência automática (3/3 = ban).", c("antipalavrao") + "  ·  " + c("addpalavra") + "  ·  " + c("listapalavrao")),
     ...item("🔊", "Figurinhas com Áudio", "Cria figurinhas animadas com som a partir de vídeos, TikTok ou links e toca o áudio no chat.", c("figaudio") + "  ·  " + c("infofigaudio")),
+    ...item("🗳️", "Votar Ban", "Abre votação no grupo para decidir a remoção de um membro por maioria de votos.", c("votarban")),
+    ...item("📡", "Avisar & Aviso Flood (Global)", "Envia avisos/divulgações (texto, foto ou vídeo) para todos os grupos de forma única ou repetida com delay anti-ban.", c("avisar") + "  ·  " + c("avisoflood") + "  ·  " + c("infoavisar")),
+    ...item("🚫", "BlockCmd 2.0", "Bloqueia ou libera comandos específicos por grupo ou globalmente.", c("blockcmd") + "  ·  " + c("unblockcmd") + "  ·  " + c("infoblockcmd")),
+    ...item("💎", "Sistema de Aluguel 2.0", "Novo painel completo de aluguel de grupos com controle de validade, renovação e avisos automáticos.", c("aluguel") + "  ·  " + c("infoaluguel")),
+    ...item("🧠", "IA Aleatory Mais Inteligente + Áudios", "IA aprimorada que conversa no grupo/PV e agora também responde com áudios naturais em português.", c("ia") + "  ·  " + c("iaaleatory") + "  ·  " + c("infoia")),
     sep,
     "⚡  *ESTABILIDADE & PROTEÇÃO*",
     sep,
@@ -3072,11 +3081,24 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
                   (_ausEntry.aliases || []).find((a) =>
                     String(a).endsWith("@s.whatsapp.net"),
                   ) || null;
-                const _ausM = resolveMentionForMember(
+                let _ausM = resolveMentionForMember(
                   _ausEntry.id,
                   groupMembers,
                   _extraPn,
                 );
+                if (!_ausM.phoneNumber && conn?.signalRepository?.lidMapping?.getPNForLID) {
+                  try {
+                    const _ausLidCand =
+                      (_ausEntry.aliases || []).find((a) => String(a).endsWith("@lid")) ||
+                      (String(_ausEntry.id).endsWith("@lid") ? _ausEntry.id : null);
+                    if (_ausLidCand) {
+                      const _mappedPn = await conn.signalRepository.lidMapping.getPNForLID(_ausLidCand);
+                      if (_mappedPn) {
+                        _ausM = resolveMentionForMember(_ausEntry.id, groupMembers, _mappedPn);
+                      }
+                    }
+                  } catch { }
+                }
                 const _ausStats = getMemberGroupStats(
                   countMessage,
                   from,
@@ -3085,7 +3107,7 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
                 );
                 _blocks.push(
                   buildAusenteNoticeMessage({
-                    mentionTag: _ausM.tag,
+                    mentionTag: _ausM.tag || (_ausM.display ? `@${_ausM.display}` : ""),
                     entry: _ausEntry,
                     stats: _ausStats,
                   }),
@@ -12701,7 +12723,8 @@ GRUPO INTERAJA, NÃO PRECISAMOS DE ENFEITES,INATIVOS SERAO REMOVIDOS ❌*
         // ═══════════════════════════════════════════════════════════════
         case "divulgar":
         case "divulgargp":
-        case "divulgartodos": {
+        case "divulgartodos":
+        case "avisar": {
           if (!SoDono && !isnit && !issupre && !ischyt && !info.key.fromMe)
             return reply(Res_SoDono);
 
@@ -12820,7 +12843,8 @@ GRUPO INTERAJA, NÃO PRECISAMOS DE ENFEITES,INATIVOS SERAO REMOVIDOS ❌*
 
         // ═══ DIVULGAR FLOOD — ENVIAR MESMA DIVULGAÇÃO VÁRIAS VEZES (SEM TEXTO EXTRA) ═══
         case "divulgarflood":
-        case "flooddivulgar": {
+        case "flooddivulgar":
+        case "avisoflood": {
           if (!SoDono && !isnit && !issupre && !ischyt && !info.key.fromMe)
             return reply(Res_SoDono);
 

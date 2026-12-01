@@ -571,5 +571,34 @@
         "nick": "Membro Teste"
       }
     ]
+  },
+  {
+    "groupId": "120363999997777666@g.us",
+    "numbers": [
+      {
+        "id": "198765432109876@lid",
+        "messages": 0,
+        "figus": 0,
+        "cmd_messages": 2,
+        "aparelho": "Android ツ",
+        "nick": "Usuario Teste"
+      },
+      {
+        "id": "5511955553333@s.whatsapp.net",
+        "messages": 3,
+        "cmd_messages": 0,
+        "aparelho": "Android ツ",
+        "figus": 0,
+        "nick": "Usuario Teste"
+      },
+      {
+        "id": "5511944444444@s.whatsapp.net",
+        "messages": 2,
+        "cmd_messages": 0,
+        "aparelho": "Android ツ",
+        "figus": 0,
+        "nick": "Usuario Teste"
+      }
+    ]
   }
 ]
