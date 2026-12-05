@@ -1,0 +1,3 @@
+minimumReleaseAgeExclude:
+  - '@whiskeysockets/baileys@7.0.2'
+  - libsignal@6.0.1

@@ -1461,7 +1461,7 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
       const pushname = info.pushName ? info.pushName : "";
 
       if (nescessario.visualizarmsg) {
-        conn.readMessages([info.key]);
+        conn.readMessages([info.key]).catch(() => { });
       } else {
         if (from === "status@broadcast" || from.includes("status")) return;
       }
@@ -1710,7 +1710,7 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
 
       try {
         var DonoNoGrupo = isGroup
-          ? JSON.stringify(groupMetadata).includes(from)
+          ? Boolean(groupMetadata && groupMetadata.id === from)
             ? from.includes("status")
               ? true
               : VR_JSON_GLOBAL

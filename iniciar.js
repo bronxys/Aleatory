@@ -3,8 +3,9 @@ const fs = require("fs");
 const path = require("path");
 
 // Lista de todas as dependências essenciais para o bot funcionar
+const TARGET_BAILEYS_VERSION = "7.0.2";
 const dependencies = [
-  "@whiskeysockets/baileys@7.0.0-rc14",
+  `@whiskeysockets/baileys@${TARGET_BAILEYS_VERSION}`,
   "@hapi/boom",
   "axios",
   "fs-extra",
@@ -21,18 +22,39 @@ const dependencies = [
   "file-type@16.5.3",
 ];
 
+function _isBaileysVersionAtLeast(current, minTuple = [7, 0, 2]) {
+  if (!current || typeof current !== "string") return false;
+  // Rejeita release candidates (ex: 7.0.0-rc14) quando já existe release estável 7.0.2+
+  if (current.includes("-")) return false;
+  const parts = current.split(".").map((n) => parseInt(n, 10));
+  if (parts.length < 3 || parts.some((n) => !Number.isFinite(n))) return false;
+  for (let i = 0; i < 3; i++) {
+    if (parts[i] > minTuple[i]) return true;
+    if (parts[i] < minTuple[i]) return false;
+  }
+  return true;
+}
+
 function checkAndInstall() {
   console.log("\x1b[36m[SISTEMA]\x1b[0m Verificando ambiente do bot...");
   let missing = false;
+  let needsBaileysUpgrade = false;
+  let installedBaileysVer = null;
 
   // Verifica se as principais bibliotecas estão presentes
   try {
     require("colors");
     require("axios");
     require("fs-extra");
-    // Baileys é ESM, verificar se o diretório existe no node_modules
-    if (!fs.existsSync("./node_modules/@whiskeysockets/baileys")) {
+    const baileysPkgPath = "./node_modules/@whiskeysockets/baileys/package.json";
+    if (!fs.existsSync(baileysPkgPath)) {
       missing = true;
+    } else {
+      const bPkg = JSON.parse(fs.readFileSync(baileysPkgPath, "utf8"));
+      installedBaileysVer = bPkg?.version || null;
+      if (!_isBaileysVersionAtLeast(installedBaileysVer, [7, 0, 2])) {
+        needsBaileysUpgrade = true;
+      }
     }
   } catch (e) {
     missing = true;
@@ -50,12 +72,9 @@ function checkAndInstall() {
     );
 
     try {
-      execSync(`npm install ${dependencies.join(" ")}`, { stdio: "inherit" });
+      execSync(`npm install --no-audit --no-fund ${dependencies.join(" ")}`, { stdio: "inherit" });
       console.log(
         "\x1b[32m[SUCESSO]\x1b[0m Todas as dependências foram instaladas!"
-      );
-      console.log(
-        "\x1b[36m[SISTEMA]\x1b[0m Reiniciando o processo para carregar as bibliotecas..."
       );
     } catch (err) {
       console.log("\x1b[31m[ERRO]\x1b[0m Falha na instalação automática.");
@@ -65,8 +84,27 @@ function checkAndInstall() {
       );
       process.exit(1);
     }
+  } else if (needsBaileysUpgrade) {
+    console.log(
+      `\x1b[33m[ATUALIZAÇÃO]\x1b[0m Baileys ${installedBaileysVer || "antigo"} detectado. Atualizando para @whiskeysockets/baileys@${TARGET_BAILEYS_VERSION}...`
+    );
+    try {
+      execSync(
+        `npm install --no-audit --no-fund @whiskeysockets/baileys@${TARGET_BAILEYS_VERSION}`,
+        { stdio: "inherit" }
+      );
+      console.log(
+        `\x1b[32m[SUCESSO]\x1b[0m Baileys atualizado para ${TARGET_BAILEYS_VERSION}!`
+      );
+    } catch (err) {
+      console.log(
+        `\x1b[33m[AVISO]\x1b[0m Não foi possível atualizar o Baileys automaticamente (${err?.message || err}). Continuando com a versão ${installedBaileysVer}...`
+      );
+    }
   } else {
-    console.log("\x1b[32m[SISTEMA]\x1b[0m Ambiente verificado com sucesso!");
+    console.log(
+      `\x1b[32m[SISTEMA]\x1b[0m Ambiente verificado com sucesso! (Baileys ${installedBaileysVer || TARGET_BAILEYS_VERSION})`
+    );
   }
 }
 
@@ -200,9 +238,9 @@ function _applyParticipantUpdateToCache(groupId, action, participants) {
 // ═══════════════════════════════════════════════════════════
 // FUNÇÃO PARA BUSCAR VERSÃO MAIS RECENTE DO WA WEB
 // Prioriza a versão AO VIVO da Meta (web.whatsapp.com/sw.js) para não depender
-// de PRs/releases do Baileys, com piso mínimo atualizado (PR #2939: 2.3000.1056491763)
+// de PRs/releases do Baileys, com piso mínimo atualizado (Dez/2026: 2.3000.1057510314)
 // ═══════════════════════════════════════════════════════════
-const MIN_WA_WEB_VERSION = [2, 3000, 1056491763];
+const MIN_WA_WEB_VERSION = [2, 3000, 1057510314];
 const WA_VERSION_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutos
 let _cachedWAVersion = null;
 let _cachedWAVersionAt = 0;
@@ -383,55 +421,129 @@ process.on('uncaughtException', (err) => {
 // ════════════════════════════════════════════════════════
 // GUARDIÃO DA SESSÃO — PROTEÇÃO ABSOLUTA DO QRCODE/CREDS
 // ════════════════════════════════════════════════════════
-// NOTA: CREDS_PATH e CREDS_BACKUP_PATH são definidos após a declaração de qrcode (linha ~249)
+// NOTA: CREDS_PATH e CREDS_BACKUP_PATH são definidos após a declaração de qrcode
 
-// Backup automático do creds.json
+function _isValidCredsObject(obj) {
+  return Boolean(
+    obj &&
+    typeof obj === "object" &&
+    obj.noiseKey &&
+    obj.signedIdentityKey
+  );
+}
+
+// Backup automático e validado do creds.json (nunca sobrescreve backup bom com arquivo corrompido)
 function _backupCreds() {
   try {
-    if (fs.existsSync(CREDS_PATH)) {
-      fs.copyFileSync(CREDS_PATH, CREDS_BACKUP_PATH);
+    if (!fs.existsSync(CREDS_PATH)) return false;
+    const raw = fs.readFileSync(CREDS_PATH, "utf8").trim();
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    if (!_isValidCredsObject(parsed)) return false;
+    // Só atualiza o backup se já estiver pareado/registrado (ou se ainda não existir backup registrado)
+    if (!parsed.registered && fs.existsSync(CREDS_BACKUP_PATH)) {
+      try {
+        const prev = JSON.parse(fs.readFileSync(CREDS_BACKUP_PATH, "utf8"));
+        if (_isValidCredsObject(prev) && prev.registered === true) {
+          return false;
+        }
+      } catch { }
     }
+    const tmpBackup = `${CREDS_BACKUP_PATH}.tmp`;
+    fs.writeFileSync(tmpBackup, raw, "utf8");
+    try {
+      fs.renameSync(tmpBackup, CREDS_BACKUP_PATH);
+    } catch {
+      fs.writeFileSync(CREDS_BACKUP_PATH, raw, "utf8");
+      try { if (fs.existsSync(tmpBackup)) fs.unlinkSync(tmpBackup); } catch { }
+    }
+    return true;
   } catch (e) {
-    console.error('[GUARDIÃO] Erro ao fazer backup do creds.json:', e.message);
+    console.error("[GUARDIÃO] Erro ao fazer backup do creds.json:", e.message);
+    return false;
   }
 }
 
-// Restaurar creds.json do backup se necessário
+// Restaurar creds.json do backup automaticamente se estiver ausente, vazio ou corrompido
 function _restoreCreds() {
   try {
-    if (!fs.existsSync(CREDS_PATH) && fs.existsSync(CREDS_BACKUP_PATH)) {
-      fs.copyFileSync(CREDS_BACKUP_PATH, CREDS_PATH);
-      console.log('\x1b[32m[GUARDIÃO]\x1b[0m creds.json restaurado do backup!');
-      return true;
+    let mainValid = false;
+    if (fs.existsSync(CREDS_PATH)) {
+      try {
+        const rawMain = fs.readFileSync(CREDS_PATH, "utf8").trim();
+        if (rawMain) {
+          const parsedMain = JSON.parse(rawMain);
+          mainValid = _isValidCredsObject(parsedMain);
+        }
+      } catch {
+        mainValid = false;
+      }
+    }
+    if (!mainValid && fs.existsSync(CREDS_BACKUP_PATH)) {
+      const rawBak = fs.readFileSync(CREDS_BACKUP_PATH, "utf8").trim();
+      if (rawBak) {
+        const parsedBak = JSON.parse(rawBak);
+        if (_isValidCredsObject(parsedBak)) {
+          const tmpCreds = `${CREDS_PATH}.tmp`;
+          fs.writeFileSync(tmpCreds, rawBak, "utf8");
+          try {
+            fs.renameSync(tmpCreds, CREDS_PATH);
+          } catch {
+            fs.writeFileSync(CREDS_PATH, rawBak, "utf8");
+            try { if (fs.existsSync(tmpCreds)) fs.unlinkSync(tmpCreds); } catch { }
+          }
+          console.log("\x1b[32m[GUARDIÃO]\x1b[0m creds.json restaurado automaticamente do backup!");
+          return true;
+        }
+      }
     }
   } catch (e) {
-    console.error('[GUARDIÃO] Erro ao restaurar backup:', e.message);
+    console.error("[GUARDIÃO] Erro ao restaurar backup:", e.message);
   }
   return false;
 }
 
-// Função de restart SEGURO — exportada para que index.js possa usar
+// Função de restart SEGURO — serializada pelo único agendador de reconexão (sem dupla conexão)
 global._safeRestart = function () {
-  console.log('\x1b[33m[RESTART]\x1b[0m Reiniciando conexão de forma segura (sem deletar sessão)...');
-  _backupCreds(); // Garantir backup antes de reconectar
-  _isReconnecting = false; // Permitir nova conexão
-  setTimeout(() => {
-    createConnection().catch(e => console.error('[RESTART] Erro:', e.message));
-  }, 2000);
+  console.log("\x1b[33m[RESTART]\x1b[0m Reiniciando conexão de forma segura (sem deletar sessão)...");
+  _backupCreds(); // Garantir backup válido antes de reconectar
+  if (typeof _scheduleReconnect === "function") {
+    _scheduleReconnect(2000, "safeRestart", true);
+  }
 };
 
 // Interceptar process.exit para NUNCA encerrar por acidente
 const _originalExit = process.exit;
-let _exitAllowed = false; // Apenas true no menu de seleção
+let _exitAllowed = false; // Apenas true no menu de seleção ou encerramento pelo painel (SIGINT/SIGTERM)
 process.exit = function (code) {
   if (_exitAllowed) {
     return _originalExit.call(process, code);
   }
-  console.log(`\x1b[31m[GUARDIÃO]\x1b[0m process.exit(${code}) BLOQUEADO! ` +
-    `Sessão protegida. Usando restart seguro...`);
-  // Em vez de sair, fazer restart seguro
+  console.log(
+    `\x1b[31m[GUARDIÃO]\x1b[0m process.exit(${code}) BLOQUEADO! ` +
+    `Sessão protegida. Usando restart seguro...`
+  );
   if (global._safeRestart) global._safeRestart();
 };
+
+// Encerramento limpo quando o painel/Docker enviar SIGINT ou SIGTERM (evita corromper creds.json!)
+async function _gracefulShutdown(signal) {
+  if (_exitAllowed) return;
+  _exitAllowed = true;
+  console.log(`\n\x1b[33m[SISTEMA]\x1b[0m Sinal ${signal} recebido. Salvando sessão com segurança...`);
+  try { _clearReconnectTimer?.(); } catch { }
+  try { _backupCreds(); } catch { }
+  try {
+    if (_currentSocket) {
+      await _closeSocketCleanly(_currentSocket);
+      _currentSocket = null;
+    }
+  } catch { }
+  try { rl?.close?.(); } catch { }
+  _originalExit.call(process, 0);
+}
+process.once("SIGINT", () => { void _gracefulShutdown("SIGINT"); });
+process.once("SIGTERM", () => { void _gracefulShutdown("SIGTERM"); });
 // ════════════════════════════════════════════════════════
 
 const {
@@ -619,13 +731,48 @@ let _baileysUtils = null;
 let _logger = null;
 let _reconnectAttempts = 0;
 let _sessionErrorAttempts = 0;
+let _version405Attempts = 0;
+let _conflict440Attempts = 0;
 let _bannerShownOnce = false;
 let _sessionResetDone = false;
 const _MAX_RETRIES_BEFORE_RESET = 50;
 let _schedulersInitialized = false;
-// ═══ PROTEÇÃO CONTRA ACÚMULO DE SOCKETS ═══
-let _isReconnecting = false; // Impede reconexões simultâneas
+// ═══ PROTEÇÃO CONTRA ACÚMULO DE SOCKETS / DUPLA RECONEXÃO ═══
+let _isReconnecting = false; // Impede createConnection() concorrente
 let _currentSocket = null;   // Referência ao socket atual para limpeza
+let _connectionEpoch = 0;    // Geração monotônica: eventos de sockets antigos são ignorados
+let _reconnectTimer = null;  // Único timer pendente de reconexão (evita cascata)
+
+function _clearReconnectTimer() {
+  if (_reconnectTimer) {
+    clearTimeout(_reconnectTimer);
+    _reconnectTimer = null;
+  }
+}
+
+async function _closeSocketCleanly(sock) {
+  if (!sock) return;
+  try { sock.ev?.removeAllListeners?.(); } catch { }
+  try {
+    const endPromise = Promise.resolve(sock.end(undefined));
+    await Promise.race([endPromise, new Promise((r) => setTimeout(r, 2000))]);
+  } catch { }
+}
+
+function _scheduleReconnect(delayMs = 5000, sourceTag = "reconnect", forceResetFlag = false) {
+  const safeDelay = Math.max(500, Number(delayMs) || 5000);
+  _clearReconnectTimer();
+  if (forceResetFlag) {
+    _isReconnecting = false;
+  }
+  _reconnectTimer = setTimeout(() => {
+    _reconnectTimer = null;
+    _isReconnecting = false;
+    createConnection().catch((e) =>
+      console.error(`[CONEXÃO:${sourceTag}] Erro ao reconectar:`, e?.message || e)
+    );
+  }, safeDelay);
+}
 
 // ═══════════════════════════════════════════════════════════
 // CARREGAR BAILEYS (UMA VEZ)
@@ -734,42 +881,41 @@ function initializeSchedulers() {
 
 // ═══════════════════════════════════════════════════════════
 // TRATAR ERRO DE SESSÃO (NUNCA deleta sessão/QR code)
-// Backoff progressivo (30s -> 60s -> 5min) para não spammar o WhatsApp
+// Backoff progressivo (30s -> 60s -> 5min) sem timers duplicados
 // ═══════════════════════════════════════════════════════════
-async function _handleSessionError(motivo) {
+function _handleSessionError(motivo) {
   _sessionErrorAttempts += 1;
   const waitSec = _sessionErrorAttempts === 1 ? 30 : _sessionErrorAttempts === 2 ? 60 : 300;
   console.log(`\n\x1b[31m[SESSÃO]\x1b[0m ${motivo}`);
   console.log(`\x1b[33m[SESSÃO]\x1b[0m A sessão NÃO será deletada automaticamente. Próxima tentativa em ${waitSec}s...`);
-  console.log(`\x1b[33m[SESSÃO]\x1b[0m Se trocou de número ou deslogou, apague TODA a pasta "${qrcode}" e reinicie.`);
-  _isReconnecting = false;
-  await new Promise(r => setTimeout(r, waitSec * 1000));
-  createConnection();
+  console.log(`\x1b[33m[SESSÃO]\x1b[0m Se você desconectou o aparelho no celular ou trocou de número, apague a pasta "${qrcode}" e reconecte.`);
+  _scheduleReconnect(waitSec * 1000, "sessionError", true);
 }
 
 // ═══════════════════════════════════════════════════════════
 // CRIAR CONEXÃO (pode ser chamada múltiplas vezes sem duplicar)
 // ═══════════════════════════════════════════════════════════
 async function createConnection() {
-  // ═══ IMPEDIR RECONEXÃO SIMULTÂNEA ═══
+  // Cancelar eventual timer pendente e impedir execuções concorrentes
+  _clearReconnectTimer();
   if (_isReconnecting) {
     console.log('[CONEXÃO] Reconexão já em andamento, ignorando chamada duplicada...');
     return;
   }
   _isReconnecting = true;
+  const myEpoch = ++_connectionEpoch;
 
   try {
-    // ═══ FECHAR SOCKET ANTERIOR (LIMPEZA TOTAL) ═══
+    // ═══ FECHAR SOCKET ANTERIOR E AGUARDAR TCP/WS FECHAR (EVITA 440 CONFLICT!) ═══
     if (_currentSocket) {
-      console.log('[CONEXÃO] Limpando socket anterior...');
-      try {
-        _currentSocket.ev.removeAllListeners();
-      } catch (e) { /* OK: socket pode já estar morto */ }
-      try {
-        _currentSocket.end(undefined);
-      } catch (e) { /* OK: socket pode já estar fechado */ }
+      console.log('[CONEXÃO] Encerrando socket anterior antes de reconectar...');
+      const oldSock = _currentSocket;
       _currentSocket = null;
+      await _closeSocketCleanly(oldSock);
     }
+
+    // Restaurar creds.json do backup automaticamente caso tenha sido corrompido/zerado
+    _restoreCreds();
 
     await loadBaileys();
 
@@ -963,7 +1109,13 @@ async function createConnection() {
     // Isso evita que schedulers usem um socket que ainda não conectou
 
     // Registrar creds.update IMEDIATAMENTE (requestPairingCode emite creds.update!)
-    conn.ev.on("creds.update", saveCreds);
+    conn.ev.on("creds.update", async () => {
+      try {
+        await saveCreds();
+      } catch (errCreds) {
+        console.error("[CREDS] Erro ao salvar credenciais:", errCreds?.message || errCreds);
+      }
+    });
 
     // Controle de solicitação de código de pareamento (disparado só após handshake pronto)
     const _needsPairing = Boolean(
@@ -1011,6 +1163,7 @@ async function createConnection() {
         console.log(`\n  🔑 CÓDIGO DE PAREAMENTO: \x1b[1m\x1b[32m${formattedCode}\x1b[0m\n`);
       } catch (error) {
         _stopPairingLoading("");
+        if (myEpoch !== _connectionEpoch) return;
         const errCode = error?.output?.statusCode || error?.data || "";
         const errMsg = error?.message || String(error || "erro desconhecido");
         if (errCode === 405 || /405|Connection Closed|outdated/i.test(errMsg)) {
@@ -1019,14 +1172,11 @@ async function createConnection() {
         showError(
           `Erro ao gerar código (${errCode ? `${errCode} - ` : ""}${errMsg})! Tentando reconectar...`
         );
-        // Se o socket ainda não disparou 'close', força fechamento limpo para o handler reconectar
+        // Se o socket ainda não disparou 'close', fecha limpo e agenda uma única reconexão
         if (!_socketClosed) {
           _socketClosed = true;
-          try { conn.ev.removeAllListeners(); } catch { }
-          try { conn.end(undefined); } catch { }
-          await new Promise(r => setTimeout(r, 5000));
-          _isReconnecting = false;
-          createConnection();
+          await _closeSocketCleanly(conn);
+          _scheduleReconnect(5000, "pairingRetry", true);
         }
       }
     };
@@ -1041,6 +1191,7 @@ async function createConnection() {
     // ── Registrar handlers de mensagens e grupos UMA ÚNICA VEZ neste socket (evita duplicação se 'open' disparar 2x) ──
     const startAle = require("./index.js");
     conn.ev.on("messages.upsert", async (upsert) => {
+      if (myEpoch !== _connectionEpoch) return;
       try {
         if (upsert.messages) {
           for (const msg of upsert.messages) {
@@ -1057,6 +1208,7 @@ async function createConnection() {
 
     // ═══ ATUALIZAR CACHE DE METADADOS DE GRUPO (sem mutar cache do Baileys) ═══
     conn.ev.on("groups.update", async (updates) => {
+      if (myEpoch !== _connectionEpoch) return;
       for (const update of updates) {
         if (!update?.id) continue;
         // Invalidar cache do Baileys para evitar divergência em addressingMode/ephemeralDuration
@@ -1070,8 +1222,9 @@ async function createConnection() {
       }
     });
 
-    // ═══════ HANDLER DE CONEXÃO (NÃO RECURSIVO) ═══════
+    // ═══════ HANDLER DE CONEXÃO (COM PROTEÇÃO CONTRA SOCKETS ANTIGOS & LOOP) ═══════
     conn.ev.on("connection.update", async (update) => {
+      if (myEpoch !== _connectionEpoch) return;
       try {
         const { connection, lastDisconnect, qr } = update;
 
@@ -1084,16 +1237,21 @@ async function createConnection() {
         }
 
         if (connection === "close") {
+          if (_socketClosed) return; // Evitar processar 'close' duplicado do mesmo socket
           _socketClosed = true;
           _stopPairingLoading("");
-          // Limpar global.conn para que schedulers não tentem enviar em socket morto
           if (global.conn === conn) global.conn = null;
-          _isReconnecting = false;
+          if (_currentSocket === conn) _currentSocket = null;
 
           const errObj = lastDisconnect?.error;
-          const reason = new Boom(errObj)?.output?.statusCode;
+          const reason =
+            errObj?.output?.statusCode ??
+            errObj?.statusCode ??
+            new Boom(errObj || "Connection Closed")?.output?.statusCode;
           const errDetail = errObj?.message || "";
-          const errTag = errObj?.data?.tag || (typeof errObj?.data === "string" ? errObj.data : "");
+          const errTag =
+            errObj?.data?.tag ||
+            (typeof errObj?.data === "string" ? errObj.data : "");
           const detailSuffix = [errDetail, errTag].filter(Boolean).join(" / ");
 
           // Em erro 500 (badSession / Stream Errored), limpar cache puro do Baileys antes de reconectar
@@ -1101,32 +1259,47 @@ async function createConnection() {
             _baileysGroupCache.flushAll();
           }
 
-          // Em erro 405 (versão WA Web rejeitada pela Meta), invalidar cache de versão imediatamente!
+          // ── 405 (Versão WA Web rejeitada pela Meta) — vale tanto antes quanto DEPOIS de pareado! ──
           if (reason === 405) {
             _invalidateWAVersionCache();
-            if (!conn.authState.creds.registered) {
+            _version405Attempts += 1;
+            const wait405Sec = _version405Attempts === 1 ? 5 : _version405Attempts === 2 ? 15 : 30;
+            console.log(
+              `\x1b[33m[WA-WEB]\x1b[0m WhatsApp retornou 405 (${detailSuffix || "versão desatualizada"}). Atualizando versão WA Web e reconectando em ${wait405Sec}s...`
+            );
+            _scheduleReconnect(wait405Sec * 1000, "405-refresh", true);
+            return;
+          }
+
+          // ── 440 (Connection Replaced): 2 primeiras vezes aguarda fechar socket antigo antes de assumir conflito externo ──
+          if (reason === DisconnectReason.connectionReplaced || reason === 440) {
+            _conflict440Attempts += 1;
+            if (_conflict440Attempts <= 2) {
+              const wait440Sec = _conflict440Attempts === 1 ? 12 : 25;
               console.log(
-                `\x1b[33m[WA-WEB]\x1b[0m WhatsApp recusou a conexão com 405 (${detailSuffix || "versão desatualizada"}). Buscando versão mais recente e reconectando em 5s...`
+                `\x1b[33m[CONEXÃO]\x1b[0m Substituição de conexão (440) — aguardando ${wait440Sec}s para estabilizar socket (${_conflict440Attempts}/2)...`
               );
-              await new Promise(r => setTimeout(r, 5000));
-              createConnection();
+              _scheduleReconnect(wait440Sec * 1000, "440-settle", true);
               return;
             }
-          }
-
-          // ── SESSÃO ENCERRADA (LoggedOut), BAN/PROIBIDO (403), CONFLITO (440) ou CREDENCIAIS (401/405) ──
-          if (reason === DisconnectReason.loggedOut) {
-            await _handleSessionError(`WhatsApp reportou LoggedOut (${detailSuffix || "401"}).`);
+            _handleSessionError(
+              "Sessão substituída (440) — outro processo ou bot está conectado com o mesmo número."
+            );
             return;
           }
 
-          if (reason === DisconnectReason.connectionReplaced || reason === 440) {
-            await _handleSessionError("Sessão substituída (440) — outro processo conectou com o mesmo número.");
+          // ── SESSÃO ENCERRADA (LoggedOut 401) ou BLOQUEIO (403) ──
+          if (reason === DisconnectReason.loggedOut || reason === 401) {
+            _handleSessionError(
+              `WhatsApp encerrou a sessão (${detailSuffix || "401 LoggedOut — verifique Aparelhos Conectados no celular"}).`
+            );
             return;
           }
 
-          if (reason === 401 || reason === 403 || reason === 405) {
-            await _handleSessionError(`Código ${reason} (${detailSuffix || "erro de sessão/credenciais"}).`);
+          if (reason === 403) {
+            _handleSessionError(
+              `Acesso recusado pelo WhatsApp (${detailSuffix || "403 Forbidden"}).`
+            );
             return;
           }
 
@@ -1134,20 +1307,18 @@ async function createConnection() {
           if (reason === DisconnectReason.restartRequired || reason === 515) {
             console.log(`\x1b[33m[RECONEXÃO]\x1b[0m WhatsApp pediu restart (515). Reconectando em 3s...`);
             _reconnectAttempts = 0;
-            await new Promise(r => setTimeout(r, 3000));
-            createConnection();
+            _scheduleReconnect(3000, "515", true);
             return;
           }
 
-          // ── PROBLEMA DE INTERNET / STREAM ERROR (500/428/408) ──
+          // ── PROBLEMA DE INTERNET / STREAM ERROR (500/428/408/503) ──
           _reconnectAttempts++;
 
           if (_reconnectAttempts >= _MAX_RETRIES_BEFORE_RESET) {
             console.log(`\x1b[31m[CONEXÃO]\x1b[0m ${_MAX_RETRIES_BEFORE_RESET} tentativas falharam.`);
             _reconnectAttempts = 0;
             console.log(`\x1b[33m[RECONEXÃO]\x1b[0m Resetando contador. Próxima tentativa em 5 minutos...`);
-            await new Promise(r => setTimeout(r, 300_000));
-            createConnection();
+            _scheduleReconnect(300_000, "maxRetries", true);
             return;
           }
 
@@ -1161,14 +1332,16 @@ async function createConnection() {
             ` | Próxima em ${_delaySec}s...`
           );
 
-          await new Promise(r => setTimeout(r, _delayMs));
-          createConnection();
+          _scheduleReconnect(_delayMs, `retry-${reason || "close"}`, true);
 
         } else if (connection === "open") {
+          _clearReconnectTimer();
           _stopPairingLoading("");
           _savedPairingPhone = null;
           _reconnectAttempts = 0;
           _sessionErrorAttempts = 0;
+          _version405Attempts = 0;
+          _conflict440Attempts = 0;
           _isReconnecting = false;
           sessionStartTime = Date.now();
           global.conn = conn;
@@ -1675,11 +1848,9 @@ async function createConnection() {
 
   } catch (err) {
     console.error("[CONEXÃO] Erro fatal ao criar conexão:", err?.message || err);
-    _isReconnecting = false; // ═══ LIBERAR FLAG para permitir nova tentativa ═══
-    // Tentar reconectar em 10s
+    // Tentar reconectar em 10s usando o agendador único
     console.log("\x1b[33m[CONEXÃO]\x1b[0m Tentando reconectar em 10s...");
-    await new Promise(r => setTimeout(r, 10000));
-    createConnection();
+    _scheduleReconnect(10_000, "fatalCatch", true);
   }
 }
 
