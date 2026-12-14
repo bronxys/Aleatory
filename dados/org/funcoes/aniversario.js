@@ -299,32 +299,34 @@ async function checkAndCelebrate(conn) {
 
                     console.log(`🎂 Mensagem de aniversário enviada no grupo: ${groupData.subject}`);
 
-                    // Pequena pausa entre grupos para evitar flood
-                    await new Promise(r => setTimeout(r, 3000));
+                    // Pausa natural com jitter entre grupos para evitar padrão robótico
+                    await new Promise(r => setTimeout(r, 3200 + Math.floor(Math.random() * 2800)));
 
                 } catch (groupError) {
                     console.log(`⚠️ Erro ao processar grupo ${groupId}:`, groupError.message);
                 }
             }
 
-            // Enviar mensagem privada com foto
-            try {
-                const msgPrivada = gerarMensagemPrivada(userData);
-                if (imgPayload) {
-                    await conn.sendMessage(jid, {
-                        ...imgPayload,
-                        caption: msgPrivada,
-                    });
-                } else {
-                    await conn.sendMessage(jid, { text: msgPrivada });
+            // Enviar mensagem privada com foto (pula se conta estiver em Reachout Timelock 463)
+            if (!(typeof global._isReachoutTimelocked === "function" && global._isReachoutTimelocked())) {
+                try {
+                    const msgPrivada = gerarMensagemPrivada(userData);
+                    if (imgPayload) {
+                        await conn.sendMessage(jid, {
+                            ...imgPayload,
+                            caption: msgPrivada,
+                        });
+                    } else {
+                        await conn.sendMessage(jid, { text: msgPrivada });
+                    }
+                    console.log(`🎂 Mensagem privada de aniversário enviada para: ${numero}`);
+                } catch (pvError) {
+                    console.log(`⚠️ Erro ao enviar mensagem privada para ${numero}:`, pvError.message);
                 }
-                console.log(`🎂 Mensagem privada de aniversário enviada para: ${numero}`);
-            } catch (pvError) {
-                console.log(`⚠️ Erro ao enviar mensagem privada para ${numero}:`, pvError.message);
             }
 
-            // Pausa entre aniversariantes
-            await new Promise(r => setTimeout(r, 5000));
+            // Pausa natural com jitter entre aniversariantes
+            await new Promise(r => setTimeout(r, 4500 + Math.floor(Math.random() * 3500)));
         }
 
     } catch (error) {

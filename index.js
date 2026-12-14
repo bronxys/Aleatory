@@ -86,6 +86,9 @@ const {
   resetAntiVarzeaState,
 } = require("./dados/org/funcoes/antivarzea.js");
 const {
+  gaussianJitter,
+} = require("./dados/org/funcoes/antiban_guard.js");
+const {
   inspectIncomingIaMessage,
   generateIaTextReply,
   generateRandomMentionQuestion,
@@ -2253,33 +2256,51 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
 
       const isBot = info.key.fromMe ? true : false;
 
+      // Resolução segura do LID dos donos (usa lidMapping nativo do Baileys 7.x com cache de 30min —
+      // substitui o antigo conn.onWhatsApp() em toda mensagem @lid que disparava centenas de USyncQueries/min!)
       if (sender.endsWith("@lid")) {
+        if (!global._donoLidLookupCache) global._donoLidLookupCache = new Map();
+        const _nowLidCheck = Date.now();
         for (const dono of lidDonos) {
-          if (dono?.numero !== "." && dono?.lid === "nao_mexa") {
-            const [result] = await conn.onWhatsApp(dono.numero);
-            const lid = result?.lid;
-            if (lid) {
+          const _rawNumDono = String(dono?.numero || "").replace(/\D/g, "");
+          if (_rawNumDono.length < 10 || _rawNumDono.length > 15) continue;
+          if (dono?.lid !== "nao_mexa") continue;
+          const _lastTry = global._donoLidLookupCache.get(_rawNumDono) || 0;
+          if (_nowLidCheck - _lastTry < 30 * 60 * 1000) continue;
+          global._donoLidLookupCache.set(_rawNumDono, _nowLidCheck);
+
+          try {
+            const _pnJidDono = `${_rawNumDono}@s.whatsapp.net`;
+            let _resolvedDonoLid = null;
+            if (conn?.signalRepository?.lidMapping?.getLIDForPN) {
+              _resolvedDonoLid = await conn.signalRepository.lidMapping.getLIDForPN(_pnJidDono);
+            }
+            if (!_resolvedDonoLid && Array.isArray(groupMembers)) {
+              const _gmDono = groupMembers.find(
+                (gm) =>
+                  gm &&
+                  [gm.phoneNumber, gm.id]
+                    .filter(Boolean)
+                    .some((v) => String(v).split("@")[0].replace(/\D/g, "") === _rawNumDono)
+              );
+              if (_gmDono?.lid) _resolvedDonoLid = _gmDono.lid;
+              else if (_gmDono?.id && String(_gmDono.id).endsWith("@lid")) _resolvedDonoLid = _gmDono.id;
+            }
+            if (_resolvedDonoLid) {
+              const _lidFormatted = String(_resolvedDonoLid).includes("@")
+                ? String(_resolvedDonoLid)
+                : `${_resolvedDonoLid}@lid`;
               if (dono.type === "principal") {
-                const settings = JSON.parse(
-                  fs.readFileSync("./dados/settings.json"),
-                );
-                settings.numerodono_lid = lid;
-                fs.writeFileSync(
-                  "./dados/settings.json",
-                  JSON.stringify(settings, null, 2),
-                );
+                const settings = JSON.parse(fs.readFileSync("./dados/settings.json", "utf8"));
+                settings.numerodono_lid = _lidFormatted;
+                fs.writeFileSync("./dados/settings.json", JSON.stringify(settings, null, 2));
               } else {
-                const necessario = JSON.parse(
-                  fs.readFileSync("./dono/nescessario.json"),
-                );
-                necessario[`${dono.lidtxt}`] = lid;
-                fs.writeFileSync(
-                  "./dono/nescessario.json",
-                  JSON.stringify(necessario, null, 2),
-                );
+                const necessario = JSON.parse(fs.readFileSync("./dono/nescessario.json", "utf8"));
+                necessario[`${dono.lidtxt}`] = _lidFormatted;
+                fs.writeFileSync("./dono/nescessario.json", JSON.stringify(necessario, null, 2));
               }
             }
-          }
+          } catch { }
         }
       }
 
@@ -4306,56 +4327,67 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
 
       //======================================\\
 
-      function sendAlert() {
-        try {
-          var hora_ = moment.tz("America/Sao_Paulo").format("HH:mm");
-          var dataAtual = moment.tz("America/Sao_Paulo").format("YYYY-MM-DD");
-          let changed = false;
+      // Agendador único global para AVISOS.json legado (antes criava 1 novo setTimeout infinito em TODA mensagem!)
+      if (!global._legacyAvisoSchedulerStarted) {
+        global._legacyAvisoSchedulerStarted = true;
+        const _runLegacyAvisosTick = async () => {
+          try {
+            const _sockAv = global.conn;
+            if (!_sockAv || typeof _sockAv.sendMessage !== "function") return;
+            if (_sockAv.ws && _sockAv.ws.readyState !== undefined && _sockAv.ws.readyState !== 1) return;
+            if (!Array.isArray(black_) || black_.length === 0) return;
 
-          var blu_dc = black_.some((i) => i.hora === hora_);
-          if (blu_dc) {
-            let ik = black_.find((i) => i.hora === hora_);
-            if (ik && ik.PUXAR) {
-              for (let i of ik.PUXAR) {
-                if (!i || !i.idgp || !i.msg) continue;
-                if (i.avisou === dataAtual) continue; // FIX: era 'return' — parava TODOS
-                try {
-                  conn.sendMessage(i.idgp, { text: i.msg });
-                  i.avisou = dataAtual;
-                  changed = true;
-                } catch (e) {
-                  console.log("[AVISO LEGADO] Erro ao enviar:", e.message);
+            const hora_ = moment.tz("America/Sao_Paulo").format("HH:mm");
+            const dataAtual = moment.tz("America/Sao_Paulo").format("YYYY-MM-DD");
+            let changed = false;
+
+            const blu_dc = black_.some((i) => i && i.hora === hora_);
+            if (blu_dc) {
+              const ik = black_.find((i) => i && i.hora === hora_);
+              if (ik && Array.isArray(ik.PUXAR)) {
+                for (const item of ik.PUXAR) {
+                  if (!item || !item.idgp || !item.msg) continue;
+                  if (item.avisou === dataAtual) continue;
+                  try {
+                    await _sockAv.sendMessage(item.idgp, { text: item.msg });
+                    item.avisou = dataAtual;
+                    changed = true;
+                    await new Promise((r) => setTimeout(r, gaussianJitter(1500, 3000)));
+                  } catch (e) {
+                    console.log("[AVISO LEGADO] Erro ao enviar:", e.message);
+                  }
                 }
               }
             }
-          }
 
-          // Reset avisos de dias anteriores
-          for (let blk of black_) {
-            if (!blk || !blk.PUXAR) continue;
-            for (let i of blk.PUXAR) {
-              if (i.avisou && i.avisou !== dataAtual && blk.hora !== hora_) {
-                i.avisou = false;
-                changed = true;
+            // Reset avisos de dias anteriores
+            for (const blk of black_) {
+              if (!blk || !Array.isArray(blk.PUXAR)) continue;
+              for (const item of blk.PUXAR) {
+                if (item && item.avisou && item.avisou !== dataAtual && blk.hora !== hora_) {
+                  item.avisou = false;
+                  changed = true;
+                }
               }
             }
-          }
 
-          if (changed) {
-            try {
-              fs.writeFileSync(
-                "./dados/global/AVISOS.json",
-                JSON.stringify(black_, null, 2),
-              );
-            } catch { }
+            if (changed) {
+              try {
+                fs.writeFileSync(
+                  "./dados/global/AVISOS.json",
+                  JSON.stringify(black_, null, 2),
+                );
+              } catch { }
+            }
+          } catch (e) {
+            console.log("[AVISO LEGADO] Erro geral:", e.message);
           }
-        } catch (e) {
-          console.log("[AVISO LEGADO] Erro geral:", e.message);
-        }
-        setTimeout(sendAlert, 60000);
+        };
+        const _legacyTimer = setInterval(() => {
+          void _runLegacyAvisosTick();
+        }, 60000);
+        if (typeof _legacyTimer.unref === "function") _legacyTimer.unref();
       }
-
-      sendAlert();
 
       //=========(ANTIPV-QUE-SÓ-FALA)==========\\
 
@@ -4393,23 +4425,42 @@ const startAle = async (upsert, conn, qrcode, sessionStartTim) => {
         return;
       }
 
-      // ANTI_LIGAR \\
-      if (!isGroup && isAnticall && !BLC_ANTCL.includes(sender)) {
+      // ANTI_LIGAR (registrado UMA única vez por socket — evita rajada de mensagens/bloqueios duplicados!) \\
+      if (conn?.ws && typeof conn.ws.on === "function" && !conn.__aleatoryAntiCallBound) {
+        conn.__aleatoryAntiCallBound = true;
+        const _recentCallHandled = new Map();
         conn.ws.on("CB:call", async (B) => {
-          if (B.content[0].tag == "offer") {
-            conn
-              .sendMessage(B.content[0].attrs["call-creator"], {
-                text: "_- 🫵🏻 Ô filho da puta não liga pro bot, tá vendo que é um robô 🤦🏻‍♂️ - _\n\n Tá carente caralho, vai ser bloqueado seu lixo desgraçado tmnc 🤬\n\n_- 🖕🏿🖕🏿🖕🏿🖕🏿🖕🏿🖕🏿 _-",
+          try {
+            if (!nescessario?.anticall) return;
+            const _offerNode = B?.content?.[0];
+            if (!_offerNode || _offerNode.tag !== "offer") return;
+            const _callCreator = _offerNode.attrs?.["call-creator"];
+            const _callId = _offerNode.attrs?.["call-id"];
+            if (!_callCreator) return;
+
+            const _nowCall = Date.now();
+            const _dedupKey = _callId || _callCreator;
+            const _prevCallAt = _recentCallHandled.get(_dedupKey) || 0;
+            if (_nowCall - _prevCallAt < 15000) return;
+            _recentCallHandled.set(_dedupKey, _nowCall);
+            if (_recentCallHandled.size > 100) {
+              const _oldest = _recentCallHandled.keys().next().value;
+              if (_oldest !== undefined) _recentCallHandled.delete(_oldest);
+            }
+
+            if (_callId && typeof conn.rejectCall === "function") {
+              await conn.rejectCall(_callId, _callCreator).catch(() => { });
+            }
+            await new Promise((r) => setTimeout(r, gaussianJitter(1200, 2200)));
+            await conn
+              .sendMessage(_callCreator, {
+                text: "📵 *Chamadas não são aceitas neste número.*\n> Este contato é um bot automático e ligações resultam em bloqueio automático.",
               })
-              .then(() => {
-                conn.updateBlockStatus(
-                  B.content[0].attrs["call-creator"],
-                  "block",
-                );
-              });
-          }
+              .catch(() => { });
+            await new Promise((r) => setTimeout(r, gaussianJitter(1500, 2500)));
+            await conn.updateBlockStatus(_callCreator, "block").catch(() => { });
+          } catch { }
         });
-        BLC_ANTCL.push(sender);
       }
 
       //======================================\\ ANTNMSCVRS
@@ -12174,7 +12225,16 @@ ${ABC.siafi}`);
             aud_d.audio = { url: aud_d.url };
           }
           for (i = 0; i < rgp.length; i++) {
-            conn.sendMessage(rgp[i].id, DFC);
+            if (typeof global._isReachoutTimelocked === "function" && global._isReachoutTimelocked()) {
+              console.warn("[ANTIBAN] Transmissão interrompida por Reachout Timelock (463).");
+              break;
+            }
+            try {
+              await conn.sendMessage(rgp[i].id, DFC);
+            } catch { }
+            if (i < rgp.length - 1) {
+              await sleep(gaussianJitter(2800, 4800));
+            }
           }
           break;
 
@@ -12327,6 +12387,9 @@ GRUPO INTERAJA, NÃO PRECISAMOS DE ENFEITES,INATIVOS SERAO REMOVIDOS ❌*
                 LinkDoGp = await conn.groupInviteCode(ingfoo[i].id);
               } catch {
                 LinkDoGp = "Não foi possivel puxar.";
+              }
+              if (ingfoo.length > 5 && i < ingfoo.length - 1) {
+                await sleep(gaussianJitter(350, 650));
               }
               var isC = ingfoo[i].isCommunity;
               teks1 += `${isC ? "• *Comunidade*" : "• *Grupo*"
@@ -12805,6 +12868,11 @@ GRUPO INTERAJA, NÃO PRECISAMOS DE ENFEITES,INATIVOS SERAO REMOVIDOS ❌*
           let _divFalha = 0;
 
           for (const gpId of _divGroups) {
+            if (typeof global._isReachoutTimelocked === "function" && global._isReachoutTimelocked()) {
+              await reply(`⚠️ *DIVULGAÇÃO PAUSADA POR SEGURANÇA (463)*\n\n✅ Enviados: ${_divSucesso}\n❌ Falhas: ${_divFalha}\n> O WhatsApp sinalizou limite temporário; aguarde antes de retomar.`);
+              delete global._avisoAtivo[_divId];
+              return;
+            }
             if (!global._avisoAtivo[_divId]) {
               await reply(`⏹️ *DIVULGAÇÃO CANCELADA*\n\n✅ Enviados: ${_divSucesso}\n❌ Falhas: ${_divFalha}\n📋 Restantes: ${_totalGp - _divSucesso - _divFalha}`);
               delete global._avisoAtivo[_divId];
@@ -12829,7 +12897,11 @@ GRUPO INTERAJA, NÃO PRECISAMOS DE ENFEITES,INATIVOS SERAO REMOVIDOS ❌*
               console.error(`[DIVULGAR] Falha em ${gpId}: ${e?.message || e}`);
             }
 
-            await new Promise(r => setTimeout(r, 2000 + Math.floor(Math.random() * 1000)));
+            // Delay com jitter Gaussiano natural + respiro extra a cada 15 grupos
+            const _divWait = _divSucesso > 0 && _divSucesso % 15 === 0
+              ? gaussianJitter(9000, 14000)
+              : gaussianJitter(2800, 5200);
+            await new Promise(r => setTimeout(r, _divWait));
           }
 
           delete global._avisoAtivo[_divId];
@@ -12929,6 +13001,11 @@ GRUPO INTERAJA, NÃO PRECISAMOS DE ENFEITES,INATIVOS SERAO REMOVIDOS ❌*
           let _flFalha = 0;
 
           for (const gpId of _flGroups) {
+            if (typeof global._isReachoutTimelocked === "function" && global._isReachoutTimelocked()) {
+              await reply(`⚠️ *DIVULGAÇÃO FLOOD PAUSADA POR SEGURANÇA (463)*\n\n✅ Enviados: ${_flSucesso}\n❌ Falhas: ${_flFalha}`);
+              delete global._avisoAtivo[_flId];
+              return;
+            }
             if (!global._avisoAtivo[_flId]) {
               await reply(`⏹️ *DIVULGAÇÃO CANCELADA*\n\n✅ Enviados: ${_flSucesso}\n❌ Falhas: ${_flFalha}`);
               delete global._avisoAtivo[_flId];
@@ -12954,10 +13031,13 @@ GRUPO INTERAJA, NÃO PRECISAMOS DE ENFEITES,INATIVOS SERAO REMOVIDOS ❌*
                 _flFalha++;
               }
               if (_flI < _flQtd - 1) {
-                await new Promise(r => setTimeout(r, 1000 + Math.floor(Math.random() * 500)));
+                await new Promise(r => setTimeout(r, gaussianJitter(1500, 2800)));
               }
             }
-            await new Promise(r => setTimeout(r, 2000 + Math.floor(Math.random() * 1000)));
+            const _flGroupWait = _flSucesso > 0 && _flSucesso % 15 === 0
+              ? gaussianJitter(9000, 14000)
+              : gaussianJitter(2800, 5200);
+            await new Promise(r => setTimeout(r, _flGroupWait));
           }
 
           delete global._avisoAtivo[_flId];

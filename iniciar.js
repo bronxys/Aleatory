@@ -116,6 +116,12 @@ checkAndInstall();
 const readline = require("readline");
 const { Boom } = require("@hapi/boom");
 const NodeCache = require("node-cache");
+const {
+  installAntiBanGuard,
+  setReachoutTimelockState,
+  isReachoutTimelocked,
+} = require("./dados/org/funcoes/antiban_guard.js");
+global._isReachoutTimelocked = isReachoutTimelocked;
 
 // ═══════════════════════════════════════════════════════════
 // STORE DE MENSAGENS — Para o callback getMessage do Baileys 7.x
@@ -752,6 +758,7 @@ function _clearReconnectTimer() {
 
 async function _closeSocketCleanly(sock) {
   if (!sock) return;
+  try { sock.__antiBanGuard?.destroy?.(); } catch { }
   try { sock.ev?.removeAllListeners?.(); } catch { }
   try {
     const endPromise = Promise.resolve(sock.end(undefined));
@@ -1025,7 +1032,8 @@ async function createConnection() {
     const conn = _makeWASocket({
       logger: _logger,
       version: waVersion,
-      browser: Browsers.ubuntu("Chrome"),
+      browser: Browsers.windows("Chrome"),
+      countryCode: "BR",
       printQRInTerminal: false,
       auth: {
         creds: state.creds,
@@ -1042,6 +1050,7 @@ async function createConnection() {
       connectTimeoutMs: 60_000,
       defaultQueryTimeoutMs: 60_000,  // Evita falhas de query sob carga
       retryRequestDelayMs: 500,       // Backoff interno mais rápido
+      maxMsgRetryCount: 4,            // Evita loop excessivo de retries de descriptografia
       // ═══ getMessage — ESSENCIAL para Baileys 7.x ═══
       // Permite retry de descriptografia quando mensagem chega fora de ordem
       getMessage: async (key) => {
@@ -1102,6 +1111,9 @@ async function createConnection() {
       _groupMetadataInFlight.set(jid, fetchPromise);
       return fetchPromise;
     };
+
+    // ═══ CAMADA TRANSPARENTE ANTI-BAN (Pacing Gaussiano, Lote de Leitura, Cache USync/Grupos) ═══
+    installAntiBanGuard(conn);
 
     // ═══ GUARDAR REFERÊNCIA DO SOCKET ATUAL ═══
     _currentSocket = conn;
@@ -1226,7 +1238,26 @@ async function createConnection() {
     conn.ev.on("connection.update", async (update) => {
       if (myEpoch !== _connectionEpoch) return;
       try {
-        const { connection, lastDisconnect, qr } = update;
+        const { connection, lastDisconnect, qr, reachoutTimeLock } = update;
+
+        // Monitorar aviso oficial de restrição temporária (Reachout Timelock / 463) do Baileys 7.0.2
+        if (reachoutTimeLock) {
+          const untilMs = reachoutTimeLock.timeEnforcementEnds
+            ? new Date(reachoutTimeLock.timeEnforcementEnds).getTime()
+            : 0;
+          setReachoutTimelockState(
+            Boolean(reachoutTimeLock.isActive),
+            untilMs,
+            reachoutTimeLock.enforcementType || null
+          );
+          if (reachoutTimeLock.isActive) {
+            console.warn(
+              `\x1b[33m[ANTIBAN]\x1b[0m WhatsApp ativou restrição temporária Reachout Timelock` +
+              (reachoutTimeLock.timeEnforcementEnds ? ` até ${reachoutTimeLock.timeEnforcementEnds}` : "") +
+              `. Envios em massa/proativos foram pausados automaticamente para proteger a conta.`
+            );
+          }
+        }
 
         // No modo código de pareamento, o primeiro evento 'qr' confirma que o handshake Noise terminou
         if (qr && _needsPairing && !_pairingRequested) {
@@ -1240,6 +1271,7 @@ async function createConnection() {
           if (_socketClosed) return; // Evitar processar 'close' duplicado do mesmo socket
           _socketClosed = true;
           _stopPairingLoading("");
+          try { conn.__antiBanGuard?.destroy?.(); } catch { }
           if (global.conn === conn) global.conn = null;
           if (_currentSocket === conn) _currentSocket = null;
 

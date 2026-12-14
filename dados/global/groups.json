@@ -1,1 +1,18 @@
-[]
+[
+  {
+    "id": "120363999997777666@g.us",
+    "subject": "Grupo AntiBan Teste",
+    "desc": "",
+    "participants": [
+      {
+        "id": "5511000000000@s.whatsapp.net",
+        "admin": "admin"
+      },
+      {
+        "id": "99887766554433@lid",
+        "phoneNumber": "5511977776666@s.whatsapp.net",
+        "admin": null
+      }
+    ]
+  }
+]

@@ -251,6 +251,77 @@ function isAnimatedWebpBuffer(buf) {
 }
 
 /**
+ * Garante que um WebP animado preserve transparência real do canvas (RFC 9649):
+ * - Corrige o bug do FFmpeg/libwebp_anim que grava `ANIM.bgColor = [255,255,255,255]` (branco opaco).
+ * - Corrige o bug do `node-webpmux` que limpa o bit Alpha (`0x10`) do chunk `VP8X` ao salvar EXIF
+ *   em figurinhas animadas — o que causaria barras brancas/pretas em vídeos/GIFs não-quadrados.
+ */
+function ensureAnimatedWebpTransparency(webpBuffer, { forceTransparentBg = false } = {}) {
+  if (!isWebpBuffer(webpBuffer)) return webpBuffer;
+
+  const out = Buffer.from(webpBuffer);
+  let vp8xDataStart = -1;
+  let animDataStart = -1;
+  let canvasW = 0;
+  let canvasH = 0;
+  let hasAnimFlag = false;
+  let needsAlpha = false;
+
+  let off = 12;
+  while (off + 8 <= out.length) {
+    const fourcc = out.toString("ascii", off, off + 4);
+    const chunkSize = out.readUInt32LE(off + 4);
+    const dataStart = off + 8;
+    const dataEnd = dataStart + chunkSize;
+    if (dataEnd > out.length) break;
+
+    if (fourcc === "VP8X" && chunkSize >= 10) {
+      vp8xDataStart = dataStart;
+      hasAnimFlag = Boolean(out[dataStart] & 0x02);
+      canvasW = out.readUIntLE(dataStart + 4, 3) + 1;
+      canvasH = out.readUIntLE(dataStart + 7, 3) + 1;
+    } else if (fourcc === "ANIM" && chunkSize >= 6) {
+      animDataStart = dataStart;
+    } else if (fourcc === "ANMF" && chunkSize >= 16) {
+      const fx = out.readUIntLE(dataStart, 3) * 2;
+      const fy = out.readUIntLE(dataStart + 3, 3) * 2;
+      const fw = out.readUIntLE(dataStart + 6, 3) + 1;
+      const fh = out.readUIntLE(dataStart + 9, 3) + 1;
+      if (canvasW > 0 && canvasH > 0 && (fx > 0 || fy > 0 || fw < canvasW || fh < canvasH)) {
+        needsAlpha = true;
+      }
+      // Inspecionar sub-chunks do frame (ALPH / VP8L)
+      let sub = dataStart + 16;
+      while (!needsAlpha && sub + 8 <= dataEnd) {
+        const subFourcc = out.toString("ascii", sub, sub + 4);
+        const subSize = out.readUInt32LE(sub + 4);
+        if (subFourcc === "ALPH" || subFourcc === "VP8L") {
+          needsAlpha = true;
+          break;
+        }
+        sub = sub + 8 + subSize + (subSize & 1);
+      }
+    }
+
+    off = dataEnd + (chunkSize & 1);
+  }
+
+  if (animDataStart >= 0 && (forceTransparentBg || needsAlpha)) {
+    // BGRA = [0, 0, 0, 0] (fundo 100% transparente)
+    out[animDataStart] = 0;
+    out[animDataStart + 1] = 0;
+    out[animDataStart + 2] = 0;
+    out[animDataStart + 3] = 0;
+  }
+
+  if (vp8xDataStart >= 0 && hasAnimFlag && needsAlpha) {
+    out[vp8xDataStart] |= 0x10; // Bit Alpha (VP8X)
+  }
+
+  return out;
+}
+
+/**
  * Injeta metadados EXIF de figurinha do WhatsApp em um arquivo WebP (estático ou animado).
  */
 async function stampStickerExif(webpBuffer, metadata = {}) {
@@ -285,13 +356,19 @@ async function stampStickerExif(webpBuffer, metadata = {}) {
     const img = new webp.Image();
     await img.load(inFile);
     img.exif = exif;
-    await img.save(outFile);
-    return await fsp.readFile(outFile);
+    if (img.hasAnim) {
+      await img.save(outFile, { bgColor: [0, 0, 0, 0] });
+    } else {
+      await img.save(outFile);
+    }
+    const saved = await fsp.readFile(outFile);
+    return img.hasAnim ? ensureAnimatedWebpTransparency(saved) : saved;
   });
 }
 
 /**
- * Converte imagem (JPG/PNG/WebP/etc.) para figurinha estática WebP 512x512 <= 100 KB.
+ * Converte imagem (JPG/PNG/WebP/etc.) para figurinha estática WebP 512x512 <= 100 KB
+ * preservando 100% da imagem original sem corte (centralizada com fundo transparente).
  */
 async function convertImageToStickerWebp(imageBuffer, metadata = {}) {
   return await withTempDir(async (dir) => {
@@ -299,7 +376,7 @@ async function convertImageToStickerWebp(imageBuffer, metadata = {}) {
     const outFile = path.join(dir, "sticker.webp");
     await fsp.writeFile(inFile, imageBuffer);
 
-    const qualities = [80, 65, 50, 35, 20];
+    const qualities = [80, 65, 50, 35, 20, 10];
     let finalBuffer = null;
 
     for (const q of qualities) {
@@ -314,7 +391,7 @@ async function convertImageToStickerWebp(imageBuffer, metadata = {}) {
           "-vcodec",
           "libwebp",
           "-vf",
-          "scale=512:512:force_original_aspect_ratio=increase:flags=lanczos,crop=512:512",
+          "scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1,format=yuva420p",
           "-frames:v",
           "1",
           "-lossless",
@@ -419,11 +496,12 @@ function buildAnimatedWebpAttempts(durationSec) {
 }
 
 /**
- * Converte vídeo (até 10s) para figurinha animada WebP quadrada (padrão WhatsApp).
+ * Converte vídeo/GIF (até 10s) para figurinha animada WebP quadrada (padrão WhatsApp)
+ * preservando 100% do enquadramento original sem corte (centralizado com fundo transparente).
  *
- * - Compatível com vídeos 10-bit/HDR/HEVC/iPhone/TikTok (format=yuv420p,setsar=1 + -map 0:V:0).
+ * - Compatível com vídeos 10-bit/HDR/HEVC/iPhone/TikTok (format=rgba -> pad transparente -> yuva420p + -map 0:V:0).
  * - Limita threads (-threads 2) para não estourar RAM em containers de 1 GB.
- * - Center-crop quadrado 1:1 com filtro Lanczos (nítido, sem barras verticais).
+ * - Contain 1:1 com filtro Lanczos + padding 100% transparente (sem cortar rostos/legendas e sem barras pretas/brancas).
  * - Encoder libwebp_anim + preset default + compression_level 4 (~33% menor que preset icon).
  */
 async function convertVideoToAnimatedWebp(inputVideoPath, maxSeconds, metadata = {}) {
@@ -441,7 +519,7 @@ async function convertVideoToAnimatedWebp(inputVideoPath, maxSeconds, metadata =
 
     for (let i = 0; i < attempts.length; i += 1) {
       const attempt = attempts[i];
-      const vf = `fps=${attempt.fps},scale=${attempt.size}:${attempt.size}:force_original_aspect_ratio=increase:flags=lanczos,crop=${attempt.size}:${attempt.size},setsar=1,format=yuv420p`;
+      const vf = `fps=${attempt.fps},scale=${attempt.size}:${attempt.size}:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad=${attempt.size}:${attempt.size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1,format=yuva420p`;
       const buildArgs = (codec, mapSpec) => [
         "-y",
         "-v",
@@ -526,6 +604,7 @@ async function convertVideoToAnimatedWebp(inputVideoPath, maxSeconds, metadata =
       );
       stamped = finalBuffer;
     }
+    stamped = ensureAnimatedWebpTransparency(stamped, { forceTransparentBg: true });
     console.log(
       `[STICKERAUDIO] WebP animado: ${finalSize}x${finalSize} @ ${chosenAttempt.fps}fps q=${chosenAttempt.quality} (${encoderName}) -> ${Math.round(stamped.length / 1024)}KB (${clippedSec.toFixed(1)}s)`
     );
@@ -2434,6 +2513,7 @@ module.exports = {
   probeMedia,
   isWebpBuffer,
   isAnimatedWebpBuffer,
+  ensureAnimatedWebpTransparency,
   createWaveform,
   convertImageToStickerWebp,
   prepareExistingStickerWebp,
